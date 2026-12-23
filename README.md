@@ -1,10 +1,10 @@
 # FBZ 插件集合
 
-为 [FBZ](https://doc.videohack.shop/developers/) 媒体服务器编写的第三方插件，遵循官方插件规范：ZIP 根目录仅含 `manifest.json` + `server.mjs`，`runtime: "http"`，通过 sidecar 容器与宿主同回环命名空间通信。
+为 [FBZ](https://doc.videohack.shop/developers/) 媒体服务器编写的第三方插件，遵循官方插件规范：ZIP 根目录仅含 `manifest.json` + `server.mjs`，`runtime: "http"`。
 
 | 插件 ID | 名称 | 版本 | Hook | 说明 |
 | --- | --- | --- | --- | --- |
-| `duck.sync.ducklog` | Ducklog 观影同步 | 1.2.5 | 7 | 播放/标记已看同步到 Ducklog，令牌自动续期 |
+| `duck.sync.ducklog` | Ducklog 观影同步 | 1.2.6 | 7 | 播放/标记已看同步到 Ducklog，令牌自动续期 |
 
 ## 仓库结构
 
@@ -16,23 +16,55 @@
 │   ├── selftest.mjs         # 离线自检
 │   └── 使用教程.md
 └── releases/                # 可直接安装的发行包
-    └── duck.sync.ducklog-1.2.5.zip
+    └── duck.sync.ducklog-1.2.6.zip
 ```
 
-## 安装
+## 安装（两步）
 
-FBZ 后台 → 扩展中心 → 插件 → 上传 `releases/` 下的 ZIP，然后依次 `approve` → `activate` → `enable`。
+完整逐步说明见 [ducklog-sync/使用教程.md](ducklog-sync/使用教程.md) 附录 B。
 
-插件作为 sidecar 容器运行，必须与 FBZ 主容器共享回环网络：
+### 步骤 1：装插件包
+
+FBZ 只托管官方签名包，第三方包需要先放开未签名限制。在 `docker-compose.yml` 的 `fbz.environment` 下加一行后重建：
+
+```yaml
+      PLUGIN_ALLOW_UNSIGNED: "true"
+```
+
+然后 FBZ 后台 → 扩展中心 → 上传 `releases/` 下的 ZIP → `approve` → `activate` → `enable`。
+
+### 步骤 2：启动插件进程
+
+`--restart unless-stopped` 保证开机自启、崩溃重启，不需要 cron 看门狗，也不需要共享网络命名空间：
 
 ```bash
+# 把 DATA 改成你 fbz compose 里 ./data 的绝对路径
+DATA=/vol1/1000/docker/fbz/data
+
 docker run -d --name ducklog-sync \
-  --network container:fbz \
-  -v <插件数据目录>:/app:ro \
-  -e FBZ_PLUGIN_BIND=127.0.0.1:19190 \
-  94xhzy/fbz:latest \
-  /usr/local/bin/node /app/server.mjs
+  --restart unless-stopped \
+  -p 19190:19190 \
+  --add-host host.docker.internal:host-gateway \
+  -e FBZ_PLUGIN_BIND=0.0.0.0:19190 \
+  -e FBZ_BASE_URL=http://host.docker.internal:8080 \
+  -v "$DATA":/data:ro \
+  --entrypoint sh \
+  94xhzy/fbz:latest -c \
+  'exec node "$(ls -d /data/plugin-packages/extracted/duck.sync.ducklog/*/ | sort -V | tail -1)server.mjs"'
 ```
+
+镜像复用 `94xhzy/fbz:latest`（自带 node），命令自动挑选版本号最大的解包目录，所以升级插件包后只需 `docker restart ducklog-sync`。
+
+### 步骤 3：确认能通
+
+```bash
+curl -s http://127.0.0.1:19190/health
+# {"ok":true,"pluginId":"duck.sync.ducklog","version":"1.2.6"}
+
+docker exec fbz curl -s http://host.docker.internal:19190/health
+```
+
+若 FBZ 配了 `HTTP_PROXY`，必须把 `host.docker.internal` 加进 `NO_PROXY`，否则 Hook 派发会报 `plugin HTTP endpoint returned 502`。
 
 ## Ducklog 观影同步
 
