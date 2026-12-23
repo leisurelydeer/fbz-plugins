@@ -1,0 +1,1349 @@
+// Ducklog 观影同步插件（FBZ http 运行时，零依赖 ESM，Node 20+）
+// 职责：把 FBZ 的播放生命周期与「标记已看」转发到 Ducklog（Trakt API v2 兼容）
+import http from "node:http";
+import crypto from "node:crypto";
+
+const PLUGIN_ID = "duck.sync.ducklog";
+const VERSION = "1.2.5";
+const DEFAULT_API_DOMAIN = "https://ducklog-api.feifeiduck.cn";
+const DEFAULT_AUTH_DOMAIN = "https://ducklog.feifeiduck.cn";
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const KV_STATE_KEY = "duck.state";
+// 进程内状态镜像：协调「后台试跑」（无宿主令牌，不能读写 KV）与「定时任务」（可写 KV）
+let memState = {};
+const UPSTREAM_TIMEOUT_MS = 8000;
+const TOKEN_REFRESH_AHEAD_MS = 10 * 60 * 1000;
+// 定时任务改成 1 分钟后不能每分钟都去 Ducklog 校验令牌，这里做最小间隔
+const TOKEN_VERIFY_INTERVAL_MS = 30 * 60 * 1000;
+// 通知频道兜底：宿主按 channel 匹配通知目标，留空会报「no enabled global notification targets」，
+// 配对码就只剩后端日志可见。默认走 playback.all，失败再退回全局。
+const FALLBACK_NOTIFY_CHANNEL = "playback.all";
+
+const DEFAULTS = {
+  scrobble_enabled: true,
+  history_on_played: true,
+  progress_throttle_minutes: 10,
+  history_dedupe_minutes: 1440,
+};
+
+// ---------- 小工具 ----------
+const trimSlash = (v) => String(v || "").replace(/\/+$/, "");
+const asInt = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+};
+const clampPercent = (n) => Math.min(100, Math.max(0, Math.round(Number(n) * 10) / 10));
+const firstOf = (...vals) => {
+  for (const v of vals) if (v !== undefined && v !== null && v !== "") return v;
+  return undefined;
+};
+const logWarn = (...args) => console.error("[ducklog-sync]", ...args);
+const shortText = (t) => String(t || "").slice(0, 200);
+// 结构化状态日志：FBZ 后端日志里直接可读（stdout 一行一条）
+const compact = (obj, max = 600) => {
+  let s;
+  try {
+    s = JSON.stringify(obj);
+  } catch {
+    s = String(obj);
+  }
+  return s && s.length > max ? `${s.slice(0, max)}…` : s;
+};
+const logStatus = (tag, data) => console.log(`[ducklog-sync] ${tag} ${compact(data)}`);
+
+const apiBase = (cfg) => trimSlash(cfg.api_domain || DEFAULT_API_DOMAIN);
+const authBase = (cfg) => trimSlash(cfg.auth_domain || DEFAULT_AUTH_DOMAIN);
+
+// 宿主地址：优先配置，其次派发请求头，最后环境变量
+const HOST_ENV_KEYS = ["FBZ_BASE_URL", "FBZ_HOST_BASE", "FBZ_HOST_URL", "FBZ_API_BASE_URL", "FBZ_PUBLIC_URL"];
+function resolveHostBase(cfg, headers) {
+  const fromCfg = trimSlash(cfg.fbz_base_url || "");
+  if (fromCfg) return fromCfg;
+  const hdr = firstOf(headers?.["x-fbz-host-base"], headers?.["x-fbz-base-url"]);
+  if (hdr && /^https?:\/\//i.test(String(hdr))) return trimSlash(hdr);
+  for (const key of HOST_ENV_KEYS) {
+    const v = process.env[key];
+    if (v && /^https?:\/\//i.test(v)) return trimSlash(v);
+  }
+  const port = firstOf(process.env.FBZ_HTTP_PORT, process.env.FBZ_PORT);
+  if (port) return `http://127.0.0.1:${port}`;
+  return "";
+}
+
+// ---------- 宿主 Host API ----------
+async function hostFetch(ctx, path, init = {}) {
+  if (!ctx.hostBase) throw new Error("未配置 FBZ 地址，无法调用宿主 Host API");
+  if (!ctx.hostToken) throw new Error("缺少 X-FBZ-Plugin-Token，宿主未签发执行令牌");
+  const res = await fetch(`${ctx.hostBase}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      "X-FBZ-Plugin-Token": ctx.hostToken,
+      ...(init.headers || {}),
+    },
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    if (init.allow404 && res.status === 404) return null;
+    throw new Error(`Host API ${path} 返回 ${res.status}: ${shortText(text)}`);
+  }
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+async function kvGet(ctx, key) {
+  if (!ctx.hostToken) return null;
+  try {
+    const body = await hostFetch(ctx, `/api/plugin/kv/${encodeURIComponent(key)}`, { allow404: true });
+    if (body == null) return null;
+    if (typeof body === "object" && "value" in body) return body.value;
+    return body;
+  } catch (err) {
+    logWarn("读取 KV 失败", key, err.message);
+    return null;
+  }
+}
+
+async function kvPut(ctx, key, value) {
+  if (ctx.readOnly) return false;
+  if (!ctx.hostToken) return false;
+  try {
+    await hostFetch(ctx, `/api/plugin/kv/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      body: JSON.stringify({ value }),
+    });
+    return true;
+  } catch (err) {
+    logWarn("写入 KV 失败", key, err.message);
+    return false;
+  }
+}
+
+// 发一条插件通知；频道按「配置 → playback.all → 全局」依次尝试
+// 后台「通知请求」页 (/admin/notification-requests) 会留下每条消息，配对码因此可从前台看到
+async function notify(ctx, title, message, level = "info") {
+  if (ctx.readOnly) return false;
+  // 后台试跑没有宿主执行令牌：通知接口不可用，跳过即可，避免刷失败日志
+  if (!ctx.hostToken) return false;
+  const preferred = String(ctx.config.notify_channel || "").trim();
+  const channels = preferred ? [preferred] : [FALLBACK_NOTIFY_CHANNEL, ""];
+  let lastError = "";
+  for (const channel of channels) {
+    const body = { title, message, level };
+    if (channel) body.channel = channel;
+    try {
+      await hostFetch(ctx, "/api/plugin/notifications", { method: "POST", body: JSON.stringify(body) });
+      logStatus("notify.sent", { channel: channel || "(global)", title });
+      return true;
+    } catch (err) {
+      lastError = String(err.message || "");
+      if (!lastError.includes("no enabled global notification targets")) {
+        logWarn("通知发送失败", lastError);
+        return false;
+      }
+    }
+  }
+  logStatus("notify.skipped", {
+    reason: "宿主没有匹配该频道的启用通知目标，配对码请看后端日志或 Hook 试跑",
+    tried: channels.map((c) => c || "(global)"),
+    error: lastError.slice(0, 160),
+  });
+  return false;
+}
+
+// 异步派发信封不携带 config，需要主动向宿主拉取已解密物化的配置
+async function fetchHostConfig(ctx) {
+  if (!ctx.hostBase || !ctx.hostToken) return null;
+  try {
+    const body = await hostFetch(ctx, "/api/plugin/config");
+    const values = body && typeof body === "object" && body.values ? body.values : body;
+    if (!values || typeof values !== "object" || Array.isArray(values)) return null;
+    return values;
+  } catch (err) {
+    logWarn("拉取宿主配置失败", err.message);
+    return null;
+  }
+}
+
+// 把配对码等状态写回插件配置页。
+// 插件自身的宿主令牌没有 /api/admin/* 权限，必须用配置里的管理员 API 令牌。
+async function writeBackConfig(ctx, patch) {
+  const adminToken = String(ctx.config.fbz_admin_token || "").trim();
+  if (!adminToken) return { skipped: "no_admin_token" };
+  if (!ctx.hostBase) return { skipped: "no_host_base" };
+  const url = `${ctx.hostBase}/api/admin/plugins/${PLUGIN_ID}/config`;
+  const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
+  try {
+    // 先读回全部 values 再合并：FBZ 的 PUT 是整体替换，且必填字段缺失会 422
+    const cur = await fetch(url, { headers, signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) });
+    if (!cur.ok) {
+      logStatus("writeback.failed", { step: "get", status: cur.status, admin_token_len: adminToken.length });
+      return { ok: false, status: cur.status };
+    }
+    const data = await cur.json();
+    // admin GET 里 secret 字段是 { secretRef } 占位对象：原样 PUT 回去会覆盖密钥或触发 422，必须剔除
+    const clean = {};
+    for (const [k, v] of Object.entries(data.values || {})) {
+      if (v !== null && typeof v === "object") continue;
+      clean[k] = v;
+    }
+    const values = { ...clean, ...patch };
+    const put = await fetch(url, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ values, clearSecrets: [] }),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+    if (!put.ok) {
+      const text = await put.text();
+      logStatus("writeback.failed", { step: "put", status: put.status, error: shortText(text) });
+      return { ok: false, status: put.status };
+    }
+    logStatus("writeback.ok", { fields: Object.keys(patch), admin_token_len: adminToken.length });
+    return { ok: true };
+  } catch (err) {
+    logStatus("writeback.failed", { step: "network", error: shortText(err.message) });
+    return { ok: false, error: err.message };
+  }
+}
+
+// ---------- Ducklog HTTP ----------
+async function duckFetch(url, { method = "GET", token, clientId, body } = {}) {
+  const headers = {
+    "trakt-api-key": String(clientId || ""),
+    "trakt-api-version": "2",
+    "Content-Type": "application/json",
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    });
+  } catch (err) {
+    return { status: 0, ok: false, json: null, text: `network_error: ${err.message}` };
+  }
+  const text = await res.text();
+  let json = null;
+  if (text) {
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+  }
+  return { status: res.status, ok: res.ok, json, text };
+}
+
+// ---------- 令牌状态 ----------
+async function loadState(ctx) {
+  const stored = await kvGet(ctx, KV_STATE_KEY);
+  const state = typeof stored === "object" && stored !== null ? { ...stored } : {};
+  Object.assign(state, memState);
+  // 配置里手填的令牌优先，且只在值变化时覆盖，避免每次覆盖自动续期结果
+  const cfgAccess = String(ctx.config.access_token || "").trim();
+  const cfgRefresh = String(ctx.config.refresh_token || "").trim();
+  const cfgRejected = state.config_access_token_rejected;
+  if (cfgAccess && cfgAccess !== cfgRejected && cfgAccess !== state.config_access_token && cfgAccess !== state.access_token) {
+    state.access_token = cfgAccess;
+    state.config_access_token = cfgAccess;
+    if (cfgRefresh) state.refresh_token = cfgRefresh;
+    state.expires_at = undefined;
+  } else if (!state.access_token && cfgAccess && cfgAccess !== cfgRejected) {
+    state.access_token = cfgAccess;
+  }
+  if (!state.refresh_token && cfgRefresh) state.refresh_token = cfgRefresh;
+  return state;
+}
+
+async function saveState(ctx, state) {
+  // 并发请求各自持有旧快照：写回前先对齐更"新"的令牌，别把刚刷新好的令牌覆盖掉
+  if (memState && memState.access_token && state.access_token) {
+    const memExp = Date.parse(memState.expires_at || 0) || 0;
+    const curExp = Date.parse(state.expires_at || 0) || 0;
+    if (memExp > curExp) {
+      state.access_token = memState.access_token;
+      state.refresh_token = memState.refresh_token || state.refresh_token;
+      state.expires_at = memState.expires_at;
+      state.scope = memState.scope || state.scope;
+    }
+  }
+  state.updated_at = new Date().toISOString();
+  memState = { ...state };
+  await kvPut(ctx, KV_STATE_KEY, state);
+}
+
+function applyToken(state, json) {
+  state.access_token = json.access_token;
+  if (json.refresh_token) state.refresh_token = json.refresh_token;
+  const ttl = Number(json.expires_in) || 86400;
+  state.expires_at = new Date(Date.now() + ttl * 1000).toISOString();
+  state.obtained_at = new Date().toISOString();
+  state.scope = json.scope || state.scope || "public";
+}
+
+function tokenPayload(ctx, extra = {}) {
+  const body = { client_id: String(ctx.config.client_id || ""), ...extra };
+  if (ctx.config.client_secret) body.client_secret = String(ctx.config.client_secret);
+  return body;
+}
+
+let refreshPromise = null;
+
+// 采用内存里更新的令牌（并发请求刷新成功后，其它请求共享结果）
+function adoptNewerToken(state) {
+  if (!memState || !memState.access_token) return false;
+  const memExp = Date.parse(memState.expires_at || 0) || 0;
+  const curExp = Date.parse(state.expires_at || 0) || 0;
+  if (memExp <= curExp) return false;
+  state.access_token = memState.access_token;
+  state.refresh_token = memState.refresh_token || state.refresh_token;
+  state.expires_at = memState.expires_at;
+  state.scope = memState.scope || state.scope;
+  return true;
+}
+
+async function performRefresh(ctx, state) {
+  const usedRefresh = state.refresh_token;
+  const res = await duckFetch(`${authBase(ctx.config)}/oauth/token`, {
+    method: "POST",
+    clientId: ctx.config.client_id,
+    body: tokenPayload(ctx, { refresh_token: usedRefresh, grant_type: "refresh_token" }),
+  });
+
+  if (res.ok && res.json?.access_token) {
+    applyToken(state, res.json);
+    await saveState(ctx, state);
+    logStatus("token.refreshed", {
+      expires_at: state.expires_at,
+      rotated: Boolean(res.json.refresh_token),
+      has_refresh: Boolean(state.refresh_token),
+    });
+    return true;
+  }
+
+  // 网络抖动 / 429 / 5xx：不动令牌，下一轮再试，绝不因此让用户重新授权
+  if (res.status === 0 || res.status === 429 || res.status >= 500) {
+    logStatus("token.refresh.retry", { status: res.status, error: shortText(res.text) });
+    return false;
+  }
+
+  if (res.status === 400 || res.status === 401 || res.status === 403) {
+    // 并发场景下同一个 refresh_token 可能刚被别的请求换过（Ducklog 有 60 秒重放窗口）
+    const latest = await kvGet(ctx, KV_STATE_KEY);
+    const latestToken = latest && typeof latest === "object" ? latest.access_token : null;
+    const latestExp = latest && latest.expires_at ? Date.parse(latest.expires_at) || 0 : 0;
+    if (latestToken && latestToken !== state.access_token && latestExp > Date.now() + 60 * 1000) {
+      state.access_token = latestToken;
+      state.refresh_token = (latest && latest.refresh_token) || state.refresh_token;
+      state.expires_at = latest.expires_at;
+      memState = { ...memState, ...state };
+      logStatus("token.refresh.adopted", { source: "kv", expires_at: state.expires_at });
+      return true;
+    }
+    if (adoptNewerToken(state)) {
+      logStatus("token.refresh.adopted", { source: "memory", expires_at: state.expires_at });
+      return true;
+    }
+    state.refresh_token = undefined;
+    state.access_token = undefined;
+    state.expires_at = undefined;
+    state.token_error = shortText(res.text);
+    state.token_invalid_at = new Date().toISOString();
+    await saveState(ctx, state);
+    logStatus("token.refresh.failed", { status: res.status, cleared: true });
+    await notify(
+      ctx,
+      "Ducklog 需要重新授权",
+      `刷新令牌已失效（HTTP ${res.status}），下一轮计划任务会自动申请新配对码并推送到这里。`,
+      "warning",
+    );
+    return false;
+  }
+
+  logWarn("刷新令牌异常", res.status, shortText(res.text));
+  return false;
+}
+
+// 单飞：并发事件同时发现令牌快过期时只发一次刷新请求
+async function refreshTokens(ctx, state) {
+  if (!state.refresh_token) return false;
+  if (!refreshPromise) {
+    refreshPromise = performRefresh(ctx, state)
+      .catch((err) => {
+        logWarn("刷新令牌异常", err.message);
+        return false;
+      })
+      .finally(() => {
+        refreshPromise = null;
+      });
+  }
+  const ok = await refreshPromise;
+  if (ok) adoptNewerToken(state);
+  return ok;
+}
+
+async function ensureToken(ctx, state) {
+  if (!state.access_token) return null;
+  const expiresAt = state.expires_at ? Date.parse(state.expires_at) : 0;
+  if (expiresAt && expiresAt - Date.now() < TOKEN_REFRESH_AHEAD_MS) {
+    await refreshTokens(ctx, state);
+  }
+  return state.access_token || null;
+}
+
+async function apiCall(ctx, state, path, { method = "POST", body } = {}) {
+  const token = await ensureToken(ctx, state);
+  if (!token) return { status: 0, ok: false, skipped: "no_token", text: "" };
+  const send = (tok) =>
+    duckFetch(`${apiBase(ctx.config)}${path}`, { method, token: tok, clientId: ctx.config.client_id, body });
+
+  let res = await send(token);
+  if (res.status !== 401) return res;
+
+  if (state.refresh_token && (await refreshTokens(ctx, state))) {
+    return send(state.access_token);
+  }
+  if (!state.refresh_token) {
+    // 没有刷新令牌可救：标记失效，下一轮 tick 自动走设备码，不需要人工介入
+    state.access_token = undefined;
+    state.expires_at = undefined;
+    state.token_invalid_at = new Date().toISOString();
+    state.token_error = shortText(res.text);
+    await saveState(ctx, state);
+    logStatus("token.invalid", { path, cleared: true, needs_device_flow: true });
+  }
+  return res;
+}
+
+function extractProviderIds(source) {
+  const ids = firstOf(source?.providerIds, source?.ProviderIds, source?.externalIds, source?.ids) || {};
+  if (Array.isArray(ids)) {
+    const map = {};
+    for (const entry of ids) {
+      const key = String(firstOf(entry?.provider, entry?.Provider, entry?.type, entry?.name) || "").toLowerCase();
+      if (key) map[key] = firstOf(entry?.externalId, entry?.ExternalId, entry?.id, entry?.value);
+    }
+    return map;
+  }
+  return ids;
+}
+
+function pickTmdb(ids) {
+  if (!ids || typeof ids !== "object") return null;
+  for (const key of Object.keys(ids)) {
+    if (key.toLowerCase() === "tmdb") {
+      const v = asInt(ids[key]);
+      if (v) return v;
+    }
+  }
+  return null;
+}
+
+function pickShowTmdb(ids, ...extra) {
+  if (ids && typeof ids === "object") {
+    for (const key of Object.keys(ids)) {
+      const k = key.toLowerCase();
+      if (["tvshow", "series", "show", "tvseries"].includes(k)) {
+        const v = asInt(ids[key]);
+        if (v) return v;
+      }
+    }
+  }
+  return asInt(firstOf(...extra));
+}
+
+
+// ---------- 条目解析辅助 ----------
+const PARENT_ID_KEYS = [
+  "parentId", "ParentId", "parent_id", "parentPublicId",
+  "seriesId", "SeriesId", "seriesPublicId", "showId", "ShowId",
+];
+const SEASON_NUM_KEYS = ["seasonNumber", "SeasonNumber", "parentIndexNumber", "ParentIndexNumber"];
+const EPISODE_NUM_KEYS = ["episodeNumber", "EpisodeNumber", "indexNumber", "IndexNumber", "EpisodeIndexNumber"];
+const RUNTIME_KEYS = ["runtimeTicks", "RunTimeTicks", "runtime_ticks", "durationTicks", "DurationTicks"];
+
+const toTmdb = (v) => {
+  const n = Number(String(v == null ? "" : v).replace(/^tmdb[:/]/i, ""));
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+};
+
+const itemTypeOf = (node) =>
+  String(firstOf(node && node.itemType, node && node.ItemType, node && node.type, node && node.Type) || "").toLowerCase();
+
+// 时长兜底：优先 ticks，其次秒/毫秒
+function pickRuntimeTicks(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  const direct = asInt(firstOf(...RUNTIME_KEYS.map((k) => obj[k])));
+  if (direct) return direct;
+  const sec = Number(firstOf(obj.runtime, obj.Runtime, obj.durationSeconds, obj.runtimeSeconds));
+  if (Number.isFinite(sec) && sec > 0) return Math.round(sec * 1e7);
+  const ms = Number(firstOf(obj.durationMs, obj.duration));
+  if (Number.isFinite(ms) && ms > 1000) return Math.round(ms * 1e4);
+  return null;
+}
+
+// 深度扫 TMDB：宿主不同版本把外部 ID 放在 providerIds / externalIds / ids / 数组 / 单条记录里
+function deepTmdb(root, maxDepth = 5) {
+  const found = [];
+  const seen = new Set();
+  const visit = (node, depth, path) => {
+    if (!node || typeof node !== "object" || depth > maxDepth || seen.has(node)) return;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const entry of node) visit(entry, depth + 1, path);
+      return;
+    }
+    const map = extractProviderIds(node) || {};
+    for (const [key, val] of Object.entries(map)) {
+      const norm = String(key).toLowerCase().replace(/[\s_-]/g, "");
+      if (norm === "tmdb" || norm === "tmdbid" || norm === "themoviedb") {
+        const id = toTmdb(val);
+        if (id) found.push({ id, path: path.join(".") });
+      }
+    }
+    const provider = String(firstOf(node.provider, node.Provider, node.providerKey) || "").toLowerCase();
+    if (provider.includes("tmdb")) {
+      const id = toTmdb(firstOf(node.externalId, node.ExternalId, node.external_id, node.id, node.Id, node.value));
+      if (id) found.push({ id, path: path.join(".") });
+    }
+    for (const [key, val] of Object.entries(node)) {
+      if (val && typeof val === "object") visit(val, depth + 1, [...path, key]);
+    }
+  };
+  visit(root, 0, []);
+  return found;
+}
+
+function normalizePlayback(payload = {}) {
+  const root = payload;
+  const item = firstOf(root.item, root.mediaItem, root.media, root) || {};
+  const ids = extractProviderIds(item);
+  const typeRaw = String(firstOf(item.itemType, item.ItemType, item.type, root.itemType, root.type) || "").toLowerCase();
+
+  const season = asInt(firstOf(item.seasonNumber, item.SeasonNumber, item.parentIndexNumber, root.seasonNumber, root.season));
+  const episode = asInt(firstOf(item.episodeNumber, item.EpisodeNumber, item.indexNumber, root.episodeNumber, root.episode));
+  const isEpisode = typeRaw.includes("episode") || (!typeRaw.includes("movie") && Boolean(season && episode));
+
+  return {
+    itemId: firstOf(item.id, item.Id, item.itemId, item.ItemId, root.itemId, root.item?.Id),
+    // 事件里没有类型线索时留空，交给 enrichFromHost 用宿主条目详情决定 movie / episode
+    mediaType: isEpisode ? "episode" : typeRaw ? "movie" : null,
+    tmdbId: pickTmdb(ids) || asInt(firstOf(item.tmdbId, item.tmdb_id, root.tmdbId, root.tmdb_id)),
+    showTmdbId: pickShowTmdb(
+      ids,
+      item.seriesTmdbId,
+      item.series_tmdb_id,
+      item.showTmdbId,
+      root.seriesTmdbId,
+      root.series_tmdb_id,
+      root.showTmdbId,
+    ),
+    season,
+    episode,
+    title: firstOf(item.title, item.Name, item.name, root.title, root.itemTitle),
+    positionTicks: asInt(firstOf(root.positionTicks, root.PositionTicks, item.positionTicks, item.PositionTicks)),
+    runtimeTicks: asInt(firstOf(root.runtimeTicks, root.RunTimeTicks, item.runtimeTicks, item.RunTimeTicks)),
+    percentage: Number(firstOf(root.percentage, root.progress, item.percentage)),
+  };
+}
+
+// 条目详情缓存：同一集的 started/paused/progress/stopped 会反复解析，缓存 30 分钟少打宿主 API
+const ITEM_CACHE_TTL_MS = 30 * 60 * 1000;
+const itemCache = new Map();
+
+async function hostItem(ctx, itemId) {
+  const key = String(itemId);
+  const hit = itemCache.get(key);
+  if (hit && hit.exp > Date.now()) return hit.node;
+  const node = await hostFetch(ctx, `/api/plugin/items/${encodeURIComponent(key)}`);
+  if (node && typeof node === "object") {
+    itemCache.set(key, { node, exp: Date.now() + ITEM_CACHE_TTL_MS });
+    if (itemCache.size > 2000) {
+      const now = Date.now();
+      for (const [k, v] of itemCache) if (v.exp <= now) itemCache.delete(k);
+    }
+  }
+  return node;
+}
+
+// 真实播放事件通常只带 itemId(UUID)+positionTicks：TMDB、季集、时长全靠宿主条目详情补
+async function enrichFromHost(ctx, media) {
+  if (!media.itemId) return media;
+  const needIds =
+    media.mediaType === "episode"
+      ? !(media.showTmdbId && media.season && media.episode)
+      : !media.tmdbId;
+  if (!needIds && media.runtimeTicks) return media;
+
+  try {
+    const node = await hostItem(ctx, media.itemId);
+    if (!node || typeof node !== "object") return media;
+
+    // 向上找 series：宿主可能只给 parentId，剧集 TMDB 只有顺着 parent 链才拿得到
+    const chain = [node];
+    let cursor = node;
+    for (let level = 0; level < 4; level += 1) {
+      const t = itemTypeOf(cursor);
+      if (t.includes("series") || t.includes("show") || t.includes("tvshow")) break;
+      const parentId = firstOf(...PARENT_ID_KEYS.map((k) => cursor && cursor[k]));
+      if (!parentId) break;
+      const parent = await hostItem(ctx, parentId);
+      if (!parent || typeof parent !== "object") break;
+      chain.push(parent);
+      cursor = parent;
+    }
+
+    const typeRaw = itemTypeOf(node);
+    const ancestorSeason = chain.find((n) => itemTypeOf(n).includes("season")) || null;
+    const ancestorSeries =
+      chain.find((n) => {
+        const t = itemTypeOf(n);
+        return t.includes("series") || t.includes("show") || t.includes("tvshow");
+      }) || null;
+
+    const ownTmdb = (deepTmdb(node)[0] || {}).id || null;
+    const ancestorTmdb =
+      (ancestorSeries ? (deepTmdb(ancestorSeries)[0] || {}).id : null) ||
+      (chain.slice(1).flatMap((n) => deepTmdb(n)).find((hit) => hit && hit.id) || {}).id ||
+      null;
+
+    const seasonNum = asInt(
+      firstOf(
+        ...SEASON_NUM_KEYS.map((k) => node[k]),
+        ...(ancestorSeason ? SEASON_NUM_KEYS.map((k) => ancestorSeason[k]) : []),
+        ancestorSeason ? firstOf(ancestorSeason.indexNumber, ancestorSeason.IndexNumber) : null,
+      ),
+    );
+    const episodeNum = asInt(firstOf(...EPISODE_NUM_KEYS.map((k) => node[k])));
+    const isEpisode =
+      typeRaw.includes("episode") || Boolean(seasonNum && episodeNum && !typeRaw.includes("movie"));
+
+    const runtimeTicks =
+      media.runtimeTicks ||
+      pickRuntimeTicks(node) ||
+      chain.slice(1).map((n) => pickRuntimeTicks(n)).find((v) => v) ||
+      null;
+
+    const resolved = {
+      ...media,
+      mediaType: isEpisode ? "episode" : media.mediaType,
+      title: media.title || firstOf(node.title, node.name, node.Name),
+      season: media.season || seasonNum,
+      episode: media.episode || episodeNum,
+      runtimeTicks,
+      tmdbId: media.tmdbId || (isEpisode ? null : ownTmdb),
+      showTmdbId: media.showTmdbId || (isEpisode ? ancestorTmdb : null),
+    };
+    // 单集自己带 TMDB 却找不到剧集层级：FBZ 里多半存的就是剧集级 TMDB
+    if (isEpisode && !resolved.showTmdbId && ownTmdb) resolved.showTmdbId = ownTmdb;
+
+    logStatus("item.resolved", {
+      itemId: media.itemId,
+      type: resolved.mediaType,
+      tmdb: resolved.showTmdbId || resolved.tmdbId || null,
+      season: resolved.season || null,
+      episode: resolved.episode || null,
+      runtime_ticks: resolved.runtimeTicks || null,
+      levels: chain.length,
+    });
+    if (!hasIds(resolved) || !resolved.runtimeTicks) {
+      logStatus("item.detail.miss", {
+        itemId: media.itemId,
+        levels: chain.length,
+        types: chain.map((n) => itemTypeOf(n) || "?"),
+        keys: Object.keys(node).slice(0, 24),
+        tmdb_paths: deepTmdb(node).map((hit) => `${hit.id}@${hit.path || "root"}`).slice(0, 6),
+        series_tmdb_paths: ancestorSeries
+          ? deepTmdb(ancestorSeries).map((hit) => `${hit.id}@${hit.path || "root"}`).slice(0, 6)
+          : [],
+      });
+    }
+    return resolved;
+  } catch (err) {
+    logWarn("补全条目信息失败", media.itemId, err.message);
+    return media;
+  }
+}
+
+function hasIds(media) {
+  if (media.mediaType === "episode") return Boolean(media.showTmdbId && media.season && media.episode);
+  return Boolean(media.tmdbId);
+}
+
+function computeProgress(media) {
+  if (Number.isFinite(media.percentage) && media.percentage > 0) return clampPercent(media.percentage);
+  if (media.positionTicks && media.runtimeTicks) {
+    return clampPercent((media.positionTicks / media.runtimeTicks) * 100);
+  }
+  return 0;
+}
+
+function buildScrobbleBody(media, progress) {
+  const body = {
+    progress,
+    app_version: VERSION,
+    app_date: new Date().toISOString().slice(0, 10),
+  };
+  if (media.mediaType === "episode") {
+    body.show = { ids: { tmdb: media.showTmdbId } };
+    if (media.title) body.show.title = media.title;
+    body.episode = { season: media.season, number: media.episode };
+  } else {
+    body.movie = { ids: { tmdb: media.tmdbId } };
+    if (media.title) body.movie.title = media.title;
+  }
+  return body;
+}
+
+function buildHistoryBody(media) {
+  const watched_at = new Date().toISOString();
+  if (media.mediaType === "episode") {
+    return {
+      shows: [
+        {
+          ids: { tmdb: media.showTmdbId },
+          seasons: [{ number: media.season, episodes: [{ number: media.episode, watched_at }] }],
+        },
+      ],
+    };
+  }
+  return { movies: [{ ids: { tmdb: media.tmdbId }, watched_at }] };
+}
+
+// ---------- 进度上报去抖 ----------
+const lastProgressAt = new Map();
+// 进程内记住每个条目最后上报过的进度：stop 事件偶尔不带 positionTicks，
+// 直接用 0.1 兜底会把 Ducklog 里已有的续播进度覆盖掉（实测 55% → 0.1%）
+const lastKnownProgress = new Map();
+const progressKeyOf = (media) =>
+  `${media.mediaType}:${media.showTmdbId || media.tmdbId}:${media.season || 0}:${media.episode || 0}`;
+function rememberProgress(media, progress) {
+  const key = progressKeyOf(media);
+  lastKnownProgress.set(key, progress);
+  if (lastKnownProgress.size > 2000) {
+    for (const k of lastKnownProgress.keys()) {
+      lastKnownProgress.delete(k);
+      if (lastKnownProgress.size <= 1000) break;
+    }
+  }
+}
+// ---------- 观看历史去重 ----------
+// Ducklog 的 /sync/history 不做去重：同一集连点两次「标记已看」会生成两条不同 id 的历史。
+// 这里按条目维度加一层窗口缓存，窗口内重复标记直接跳过，避免把历史写脏。
+const historySeen = new Map();
+let historySeenLoaded = false;
+const KV_HISTORY_KEY = "duck.history_seen";
+
+async function loadHistorySeen(ctx) {
+  if (historySeenLoaded) return;
+  historySeenLoaded = true;
+  try {
+    const stored = await kvGet(ctx, KV_HISTORY_KEY);
+    if (stored && typeof stored === "object") {
+      for (const [k, v] of Object.entries(stored)) {
+        const ts = Date.parse(v);
+        if (Number.isFinite(ts)) historySeen.set(k, ts);
+      }
+    }
+  } catch (err) {
+    logWarn("读取历史去重缓存失败", err.message);
+  }
+}
+
+async function rememberHistory(ctx, key, at) {
+  historySeen.set(key, at);
+  if (historySeen.size > 2000) {
+    const sorted = [...historySeen.entries()].sort((a, b) => a[1] - b[1]);
+    for (const [k] of sorted.slice(0, historySeen.size - 1000)) historySeen.delete(k);
+  }
+  const payload = {};
+  for (const [k, ts] of historySeen) payload[k] = new Date(ts).toISOString();
+  await kvPut(ctx, KV_HISTORY_KEY, payload);
+}
+
+async function shouldSkipHistory(ctx, media) {
+  const minutes = Number(ctx.config.history_dedupe_minutes);
+  if (!Number.isFinite(minutes) || minutes <= 0) return false;
+  await loadHistorySeen(ctx);
+  const key = progressKeyOf(media);
+  const prev = historySeen.get(key);
+  if (!prev) return false;
+  return Date.now() - prev < minutes * 60 * 1000;
+}
+
+function shouldThrottle(ctx, media, action) {
+  if (action !== "progress") return false;
+  const minutes = Number(ctx.config.progress_throttle_minutes);
+  if (!Number.isFinite(minutes) || minutes <= 0) return false;
+  const key = progressKeyOf(media);
+  const now = Date.now();
+  const prev = lastProgressAt.get(key) || 0;
+  if (now - prev < minutes * 60 * 1000) return true;
+  lastProgressAt.set(key, now);
+  if (lastProgressAt.size > 500) lastProgressAt.clear();
+  return false;
+}
+
+// ---------- 核心动作 ----------
+async function doScrobble(ctx, action) {
+  if (ctx.config.scrobble_enabled === false) return { skipped: "scrobble_disabled" };
+
+  let media = normalizePlayback(ctx.request);
+  if (!ctx.dryRun) media = await enrichFromHost(ctx, media);
+
+  // Trakt/Ducklog 只有 start|pause|stop；周期进度用 pause 上报，避免打到不存在的 /scrobble/progress
+  const endpoint = action === "progress" ? "/scrobble/pause" : `/scrobble/${action}`;
+  const progressKnown =
+    (Number.isFinite(media.percentage) && media.percentage > 0) ||
+    Boolean(media.positionTicks && media.runtimeTicks);
+  let progress = computeProgress(media);
+
+  if (!hasIds(media)) {
+    return { skipped: "missing_tmdb_id", mediaType: media.mediaType, title: media.title || null };
+  }
+  // 时长与百分比都拿不到时不写进度，避免把 0% 当成真实播放位置覆盖掉 Ducklog 里的记录
+  if (!progressKnown && (action === "pause" || action === "progress")) {
+    return { skipped: "missing_runtime", action, mediaType: media.mediaType };
+  }
+  // stop 偶尔不带位置：退回本进程最后上报过的进度，绝不拿 0.1 覆盖已有续播记录
+  if (!progressKnown && action === "stop") {
+    const remembered = lastKnownProgress.get(progressKeyOf(media));
+    if (!remembered) return { skipped: "missing_progress", action, mediaType: media.mediaType };
+    progress = remembered;
+  }
+  if (progress <= 0 && (action === "start" || action === "stop")) progress = 0.1;
+  if (shouldThrottle(ctx, media, action)) return { skipped: "throttled", action };
+
+  const body = buildScrobbleBody(media, progress);
+  if (ctx.dryRun) return { dryRun: true, action, endpoint, progress, body };
+
+  const state = await loadState(ctx);
+  if (!state.access_token) return { skipped: "no_token", hint: "等待 Ducklog 设备码授权完成" };
+
+  const res = await apiCall(ctx, state, endpoint, { method: "POST", body });
+  logStatus("scrobble", {
+    action,
+    endpoint,
+    progress,
+    tmdb: media.showTmdbId || media.tmdbId,
+    status: res.status,
+    ok: res.ok,
+  });
+  if (res.ok) {
+    rememberProgress(media, progress);
+    return { ok: true, action, progress, tmdb: media.showTmdbId || media.tmdbId };
+  }
+  if (res.status === 409) {
+    rememberProgress(media, progress);
+    return { ok: true, action, duplicate: true };
+  }
+  logWarn(`scrobble/${action} 失败`, res.status, shortText(res.text));
+  return { ok: false, action, status: res.status, error: shortText(res.text) };
+}
+
+async function doHistory(ctx) {
+  if (ctx.config.history_on_played === false) return { skipped: "history_disabled" };
+
+  let media = normalizePlayback(ctx.request);
+  if (!ctx.dryRun) media = await enrichFromHost(ctx, media);
+
+  if (!hasIds(media)) {
+    return { skipped: "missing_tmdb_id", mediaType: media.mediaType, title: media.title || null };
+  }
+
+  const body = buildHistoryBody(media);
+  if (ctx.dryRun) return { dryRun: true, endpoint: "/sync/history", body };
+
+  const state = await loadState(ctx);
+  if (!state.access_token) return { skipped: "no_token" };
+
+  // 窗口内重复标记直接跳过，别在 Ducklog 里堆重复历史
+  if (await shouldSkipHistory(ctx, media)) {
+    logStatus("history.dedupe", {
+      tmdb: media.showTmdbId || media.tmdbId,
+      season: media.season || null,
+      episode: media.episode || null,
+    });
+    return { skipped: "duplicate_history", tmdb: media.showTmdbId || media.tmdbId };
+  }
+
+  const res = await apiCall(ctx, state, "/sync/history", { method: "POST", body });
+  logStatus("history", { status: res.status, ok: res.ok, added: res.json?.added ?? null });
+  if (res.ok) {
+    await rememberHistory(ctx, progressKeyOf(media), Date.now());
+    return { ok: true, added: res.json?.added ?? null };
+  }
+  logWarn("写入观看历史失败", res.status, shortText(res.text));
+  return { ok: false, status: res.status, error: shortText(res.text) };
+}
+
+// ---------- 设备码授权 ----------
+async function startDeviceFlow(ctx, state) {
+  if (!ctx.config.client_id) return { skipped: "missing_client_id" };
+  const res = await duckFetch(`${authBase(ctx.config)}/oauth/device/code`, {
+    method: "POST",
+    clientId: ctx.config.client_id,
+    body: tokenPayload(ctx),
+  });
+  if (!res.ok || !res.json?.device_code) {
+    logWarn("申请设备码失败", res.status, shortText(res.text));
+    return { ok: false, status: res.status, error: shortText(res.text) };
+  }
+  const j = res.json;
+  state.device = {
+    device_code: j.device_code,
+    user_code: j.user_code,
+    verification_url: j.verification_url || `${authBase(ctx.config)}/activate`,
+    interval: Number(j.interval) || 5,
+    expires_at: new Date(Date.now() + (Number(j.expires_in) || 600) * 1000).toISOString(),
+    requested_at: new Date().toISOString(),
+  };
+  await saveState(ctx, state);
+  // 配对码直接写回配置页，用户不用再翻日志或通知
+  await writeBackConfig(ctx, {
+    pairing_code: state.device.user_code,
+    pairing_url: state.device.verification_url,
+    pairing_state: "待激活：打开网址输入配对码",
+    pairing_action: false,
+  });
+  // 同时打到 stdout：即使宿主通知渠道未配置，也能在进程日志里看到配对码
+  console.log(
+    `[ducklog-sync] 设备码授权：打开 ${state.device.verification_url} 输入 ${state.device.user_code} ` +
+      `（${Math.max(1, Math.round((Date.parse(state.device.expires_at) - Date.now()) / 60000))} 分钟内有效）`,
+  );
+  // 标题里直接带配对码：部分通知目标（例如自定义 Telegram 模板）不含 {{message}} 占位符，
+  // 正文会被模板丢弃，只有标题一定能显示出来。
+  await notify(
+    ctx,
+    `Ducklog 授权码 ${state.device.user_code}`,
+    `打开 ${state.device.verification_url} 输入授权码 ${state.device.user_code}（约 10 分钟内有效）。`,
+    "info",
+  );
+  return {
+    ok: true,
+    userCode: state.device.user_code,
+    verificationUrl: state.device.verification_url,
+    expiresAt: state.device.expires_at,
+    hint: `打开 ${state.device.verification_url} 输入 ${state.device.user_code} 完成授权`,
+  };
+}
+
+async function pollDeviceFlow(ctx, state) {
+  const device = state.device;
+  if (!device?.device_code) return { skipped: "no_device_code" };
+  if (Date.parse(device.expires_at) < Date.now()) {
+    state.device = undefined;
+    await saveState(ctx, state);
+    await writeBackConfig(ctx, {
+      pairing_code: "",
+      pairing_state: "配对码已过期：重新勾选「获取配对码」即可拿新码",
+      pairing_action: false,
+    });
+    return { ok: false, expired: true };
+  }
+  const res = await duckFetch(`${authBase(ctx.config)}/oauth/device/token`, {
+    method: "POST",
+    clientId: ctx.config.client_id,
+    body: tokenPayload(ctx, { code: device.device_code }),
+  });
+  if (res.status === 200 && res.json?.access_token) {
+    applyToken(state, res.json);
+    state.device = undefined;
+    state.token_error = undefined;
+    state.token_invalid_at = undefined;
+    await saveState(ctx, state);
+    await writeBackConfig(ctx, {
+      pairing_code: "",
+      pairing_url: "",
+      pairing_state: `已授权，令牌到期 ${state.expires_at || "未知"}`,
+      pairing_action: false,
+    });
+    logStatus("device.authorized", {
+      expires_at: state.expires_at || null,
+      has_refresh: Boolean(state.refresh_token),
+      scope: state.scope || null,
+    });
+    await notify(ctx, "Ducklog 授权成功", "设备已完成绑定，播放进度与观看历史将自动同步。", "success");
+    return { ok: true, authorized: true };
+  }
+  if (res.status === 400) {
+    logStatus("设备码待确认", { user_code: device.user_code, status: res.status });
+    return {
+      ok: true,
+      pending: true,
+      userCode: device.user_code,
+      verificationUrl: device.verification_url,
+      expiresAt: device.expires_at,
+      hint: `打开 ${device.verification_url} 输入 ${device.user_code} 完成授权`,
+    };
+  }
+  if (res.status === 429) return { ok: true, slowDown: true };
+  if ([404, 409, 410, 418].includes(res.status)) {
+    state.device = undefined;
+    await saveState(ctx, state);
+    const reason =
+      res.status === 418 ? "用户在授权页拒绝了请求" : res.status === 410 ? "授权码已过期" : "设备码已失效";
+    await writeBackConfig(ctx, {
+      pairing_code: "",
+      pairing_state: `${reason}：重新勾选「获取配对码」可再申请`,
+      pairing_action: false,
+    });
+    await notify(ctx, "Ducklog 授权未完成", `${reason}，稍后将自动重新申请。`, "warning");
+    return { ok: false, status: res.status, reason };
+  }
+  logWarn("轮询设备码异常", res.status, shortText(res.text));
+  return { ok: false, status: res.status };
+}
+
+async function doTick(ctx) {
+  const state = await loadState(ctx);
+  const summary = { token: state.access_token ? "present" : "absent" };
+  logStatus("tick", {
+    host: ctx.hostBase || "(未配置)",
+    host_token: Boolean(ctx.hostToken),
+    client_id: Boolean(ctx.config.client_id),
+    token: summary.token,
+    expires_at: state.expires_at || null,
+    has_refresh: Boolean(state.refresh_token),
+    device_pending: Boolean(state.device?.device_code),
+  });
+
+  // 后台试跑没有宿主令牌，设备码只存在进程内存；这里用真实派发的令牌落一次 KV
+  if (ctx.hostToken && state.device?.device_code && state.device.persisted !== true) {
+    state.device.persisted = true;
+    await saveState(ctx, state);
+    logStatus("device.persisted", {
+      user_code: state.device.user_code,
+      expires_at: state.device.expires_at || null,
+    });
+  }
+
+  // 配置页勾选「获取配对码」后，当轮立刻申请；已授权也允许（换账号 / 提前取码）
+  if (ctx.config.pairing_action === true) {
+    const hadToken = Boolean(state.access_token);
+    summary.device = await startDeviceFlow(ctx, state);
+    if (hadToken) {
+      summary.token = "present";
+      summary.expires_at = state.expires_at || null;
+      summary.note = "已有令牌继续生效，完成新配对后切换";
+    }
+    return summary;
+  }
+
+  // 已挂起的配对码：每轮轮询一次。有令牌时也必须轮，否则换号那条路永远生效不了
+  if (state.device?.device_code) {
+    const polled = await pollDeviceFlow(ctx, state);
+    summary.device = polled;
+    if (polled?.authorized) {
+      summary.token = "present";
+      summary.expires_at = state.expires_at || null;
+    } else if (
+      (polled?.expired || polled?.ok === false) &&
+      !state.access_token &&
+      ctx.config.auto_device_login !== false
+    ) {
+      // 只有「还没授权」时才自动补发新码；已授权时挂起码过期就让它清掉，不刷通知
+      logStatus("device.renew", {
+        previous: polled?.expired ? "expired" : polled?.reason || polled?.status || "failed",
+      });
+      summary.device = await startDeviceFlow(ctx, state);
+    }
+  }
+
+  if (state.access_token) {
+    const token = await ensureToken(ctx, state);
+    summary.token = token ? "present" : "refresh_failed";
+    summary.expires_at = state.expires_at || null;
+    if (!token) {
+      if (ctx.config.auto_device_login !== false) summary.device = await startDeviceFlow(ctx, state);
+      return summary;
+    }
+
+    const lastCheck = state.token_checked_at ? Date.parse(state.token_checked_at) : 0;
+    if (lastCheck && Date.now() - lastCheck < TOKEN_VERIFY_INTERVAL_MS) {
+      // 刚校验过且令牌未变：直接复用结果，不发请求
+      summary.user = state.token_user || null;
+      summary.token_check = { ok: true, cached: true };
+      return summary;
+    }
+
+    const check = await verifyToken(ctx, state);
+    summary.token_check = check;
+    logStatus("token.verified", {
+      ok: check.ok === true,
+      status: check.status || 0,
+      user: check.user || null,
+      cleared: check.cleared === true,
+      error: check.ok ? null : check.error || check.reason || null,
+    });
+    if (check.ok) {
+      summary.user = check.user || null;
+      return summary;
+    }
+    if (check.cleared && ctx.config.auto_device_login !== false) {
+      summary.token = "invalid_cleared";
+      summary.device = state.device?.device_code ? await pollDeviceFlow(ctx, state) : await startDeviceFlow(ctx, state);
+    }
+    return summary;
+  }
+
+  if (ctx.config.auto_device_login === false) {
+    summary.hint = "未开启自动设备码授权，请手动填写访问令牌";
+    return summary;
+  }
+  // 本轮已经处理过设备码（待确认 / 刚补发 / 刚授权）就不再重复申请
+  if (summary.device) return summary;
+  summary.device = await startDeviceFlow(ctx, state);
+  return summary;
+}
+
+// 校验访问令牌是否真的被 Ducklog 接受：只有 expires_at 缺失时这是唯一可靠判据
+async function verifyToken(ctx, state) {
+  const clientId = String(ctx.config.client_id || "");
+  if (!state.access_token) return { ok: false, reason: "no_token" };
+  if (!clientId) return { ok: false, reason: "no_client_id" };
+
+  const res = await duckFetch(`${apiBase(ctx.config)}/users/me?extended=full`, {
+    clientId,
+    token: state.access_token,
+  });
+  const user = res.json?.username || res.json?.user?.username || res.json?.ids?.slug || null;
+
+  if (res.ok) {
+    state.token_checked_at = new Date().toISOString();
+    state.token_user = user || state.token_user || null;
+    if (user) state.token_user = user;
+    await saveState(ctx, state);
+    return { ok: true, status: res.status, user: user || null };
+  }
+
+  if (res.status === 401 || res.status === 403) {
+    // 配置填的令牌已失效：记录拒绝值，清空生效令牌，下一轮走设备码授权
+    if (state.config_access_token) state.config_access_token_rejected = state.config_access_token;
+    state.access_token = undefined;
+    state.expires_at = undefined;
+    state.token_invalid_at = new Date().toISOString();
+    state.token_error = shortText(res.text);
+    await saveState(ctx, state);
+    await notify(
+      ctx,
+      "Ducklog 令牌失效",
+      `访问令牌被拒绝（HTTP ${res.status}），已清空并将在下一轮发起设备码授权。`, 
+      "warning",
+    );
+    return { ok: false, status: res.status, cleared: true, error: shortText(res.text) };
+  }
+
+  return { ok: false, status: res.status, error: shortText(res.text) };
+}
+
+// 把当前运行状态整体打到日志：FBZ 后端日志里就能看到关键信息
+async function doStatus(ctx) {
+  // 没有宿主地址时不去读 KV，避免启动阶段刷噪音日志
+  const state = await loadState(ctx);
+  const snapshot = {
+    version: VERSION,
+    host_base: ctx.hostBase || null,
+    host_token_present: Boolean(ctx.hostToken),
+    client_id_present: Boolean(ctx.config.client_id),
+    client_secret_present: Boolean(ctx.config.client_secret),
+    api_domain: apiBase(ctx.config),
+    auth_domain: authBase(ctx.config),
+    auto_device_login: ctx.config.auto_device_login !== false,
+    scrobble_enabled: ctx.config.scrobble_enabled !== false,
+    history_on_played: ctx.config.history_on_played !== false,
+    progress_throttle_minutes: Number(ctx.config.progress_throttle_minutes) || 0,
+    history_dedupe_minutes: Number(ctx.config.history_dedupe_minutes) || 0,
+    token: {
+      present: Boolean(state.access_token),
+      expires_at: state.expires_at || null,
+      has_refresh: Boolean(state.refresh_token),
+    },
+    device: state.device
+      ? { user_code: state.device.user_code, verification_url: state.device.verification_url, expires_at: state.device.expires_at }
+      : null,
+    problems: !ctx.hostToken
+      ? ["启动阶段（尚无宿主执行令牌），配置与令牌状态将在首次事件派发时读取"]
+      : [
+          !ctx.config.client_id && "缺少 client_id（Ducklog → Settings → Developer Apps）",
+          !ctx.hostBase && "缺少 FBZ 地址（配置 fbz_base_url 或环境变量 FBZ_BASE_URL）",
+          !state.access_token && !state.device && "尚无令牌（等待设备码授权）",
+        ].filter(Boolean),
+  };
+  logStatus("status", snapshot);
+  if (snapshot.device) {
+    console.log(`[ducklog-sync] 待授权：打开 ${snapshot.device.verification_url} 输入 ${snapshot.device.user_code}`);
+  }
+  return snapshot;
+}
+
+// ---------- 处理器表 ----------
+const handlers = {
+  "playback.start": (ctx) => doScrobble(ctx, "start"),
+  "playback.pause": (ctx) => doScrobble(ctx, "pause"),
+  "playback.progress": (ctx) => doScrobble(ctx, "progress"),
+  "playback.stop": (ctx) => doScrobble(ctx, "stop"),
+  "playback.scrobble": (ctx) => {
+    const action = String(firstOf(ctx.request?.action, ctx.request?.scrobbleAction) || "stop").toLowerCase();
+    return doScrobble(ctx, ["start", "pause", "stop", "progress"].includes(action) ? action : "stop");
+  },
+  "history.played": (ctx) => doHistory(ctx),
+  "sync.tick": (ctx) => doTick(ctx),
+  "sync.status": (ctx) => doStatus(ctx),
+};
+
+// ---------- HTTP 服务 ----------
+function buildContext(envelope, headers) {
+  const config = { ...DEFAULTS, ...(envelope.config || {}) };
+  return {
+    pluginId: envelope.pluginId || PLUGIN_ID,
+    hookEvent: envelope.hookEvent || "",
+    handler: envelope.handler || "",
+    config,
+    request: envelope.request ?? envelope.source?.payload ?? {},
+    dryRun: envelope.dryRun === true,
+    readOnly: envelope.readOnly === true,
+    hostBase: resolveHostBase(config, headers),
+    hostToken: headers["x-fbz-plugin-token"] || "",
+  };
+}
+
+function secretOk(headers, secret) {
+  if (!secret) return true;
+  const provided = String(headers["x-fbz-plugin-secret"] || "");
+  const digest = crypto.createHash("sha256").update(provided).digest();
+  const expected = crypto.createHash("sha256").update(secret).digest();
+  return crypto.timingSafeEqual(digest, expected);
+}
+
+function sendJson(res, status, payload) {
+  const body = Buffer.from(JSON.stringify(payload));
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": body.length });
+  res.end(body);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(Object.assign(new Error("请求体超过 2 MiB"), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const pathname = (req.url || "/").split("?")[0];
+  const secret = process.env.FBZ_PLUGIN_SECRET || "";
+
+  if (req.method === "GET" && (pathname === "/health" || pathname === "/healthz")) {
+    return sendJson(res, 200, { ok: true, pluginId: PLUGIN_ID, version: VERSION });
+  }
+  if (req.method === "GET" && pathname === "/") {
+    return sendJson(res, 200, {
+      ok: true,
+      pluginId: PLUGIN_ID,
+      version: VERSION,
+      handlers: Object.keys(handlers),
+    });
+  }
+  if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method_not_allowed" });
+  if (!secretOk(req.headers, secret)) return sendJson(res, 401, { ok: false, error: "invalid_plugin_secret" });
+
+  let raw;
+  try {
+    raw = await readBody(req);
+  } catch (err) {
+    return sendJson(res, err.status || 400, { ok: false, error: err.message });
+  }
+
+  let envelope;
+  try {
+    envelope = JSON.parse(raw || "{}");
+  } catch {
+    return sendJson(res, 400, { ok: false, error: "invalid_json" });
+  }
+
+  const handler = handlers[envelope.handler];
+  if (!handler) {
+    logWarn("未知 handler", envelope.handler);
+    return sendJson(res, 404, { ok: false, error: `unknown_handler:${envelope.handler}` });
+  }
+
+  const ctx = buildContext(envelope, req.headers);
+  if (ctx.hostToken && (!envelope.config || Object.keys(envelope.config).length === 0)) {
+    const hostCfg = await fetchHostConfig(ctx);
+    if (hostCfg) {
+      ctx.config = { ...ctx.config, ...hostCfg };
+      if (!ctx.hostBase && hostCfg.fbz_base_url) ctx.hostBase = trimSlash(hostCfg.fbz_base_url);
+      logStatus("config.loaded", {
+        keys: Object.keys(hostCfg),
+        client_id_present: Boolean(ctx.config.client_id),
+        access_token_present: Boolean(ctx.config.access_token),
+      });
+    }
+  }
+  logStatus("hook", {
+    handler: envelope.handler,
+    event: ctx.hookEvent || "-",
+    dryRun: ctx.dryRun,
+    readOnly: ctx.readOnly,
+    itemId: firstOf(ctx.request?.itemId, ctx.request?.item?.id, ctx.request?.ItemId) || "-",
+  });
+
+  try {
+    const result = await handler(ctx);
+    logStatus("hook.result", { handler: envelope.handler, result });
+    return sendJson(res, 200, { ok: true, result });
+  } catch (err) {
+    logWarn("处理失败", envelope.handler, err.stack || err.message);
+    return sendJson(res, 500, { ok: false, error: err.message });
+  }
+});
+
+const bind = process.env.FBZ_PLUGIN_BIND || "";
+const bindHost = bind ? bind.split(":")[0] : process.env.HOST || "127.0.0.1";
+const bindPort = bind ? Number(bind.split(":")[1]) : Number(process.env.PORT || 19190);
+
+server.listen(bindPort, bindHost, async () => {
+  logStatus("started", {
+    version: VERSION,
+    bind: `http://${bindHost}:${bindPort}`,
+    secret_required: Boolean(process.env.FBZ_PLUGIN_SECRET),
+    host_base_env: process.env.FBZ_BASE_URL || "",
+    handlers: Object.keys(handlers),
+  });
+  // 启动后打一次状态快照：没有宿主令牌，只能报告配置层面的问题
+  try {
+    await doStatus({
+      pluginId: PLUGIN_ID,
+      hookEvent: "",
+      handler: "startup",
+      config: { ...DEFAULTS },
+      request: {},
+      dryRun: false,
+      readOnly: false,
+      hostBase: resolveHostBase({ ...DEFAULTS }, {}),
+      hostToken: "",
+    });
+  } catch (err) {
+    logWarn("启动状态快照失败", err.message);
+  }
+});

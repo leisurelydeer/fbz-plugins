@@ -1,0 +1,374 @@
+{
+  "id": "duck.sync.ducklog",
+  "name": "Ducklog 观影同步",
+  "version": "1.2.5",
+  "apiVersion": "1",
+  "runtime": "http",
+  "entrypoint": "http://127.0.0.1:19190/hook",
+  "description": "把 FBZ 的播放开始/暂停/进度/结束与「标记已看」同步到 Ducklog（Trakt API v2 兼容）。真实播放事件只带条目 ID 时自动向上解析剧集层级与 TMDB，令牌设备码授权一次后自动续期，无需手工维护。",
+  "permissions": [
+    {
+      "key": "playback.read",
+      "reason": "接收播放生命周期事件，生成 scrobble 与观看历史"
+    },
+    {
+      "key": "media.read",
+      "reason": "事件缺少 TMDB ID 时按 itemId 读取条目外部 ID"
+    },
+    {
+      "key": "scheduler.register",
+      "reason": "定时维护 OAuth 令牌并轮询设备码授权状态"
+    },
+    {
+      "key": "notification.send",
+      "reason": "通过宿主通知渠道下发授权码与同步告警"
+    }
+  ],
+  "hooks": [
+    {
+      "event": "playback.started",
+      "handler": "playback.start",
+      "mode": "async",
+      "timeoutMs": 10000
+    },
+    {
+      "event": "playback.paused",
+      "handler": "playback.pause",
+      "mode": "async",
+      "timeoutMs": 10000
+    },
+    {
+      "event": "playback.progress",
+      "handler": "playback.progress",
+      "mode": "async",
+      "timeoutMs": 10000
+    },
+    {
+      "event": "playback.stopped",
+      "handler": "playback.stop",
+      "mode": "async",
+      "timeoutMs": 10000
+    },
+    {
+      "event": "playback.scrobble",
+      "handler": "playback.scrobble",
+      "mode": "async",
+      "timeoutMs": 10000
+    },
+    {
+      "event": "user.item.played",
+      "handler": "history.played",
+      "mode": "async",
+      "timeoutMs": 10000
+    },
+    {
+      "event": "scheduler.tick",
+      "handler": "sync.tick",
+      "mode": "async",
+      "timeoutMs": 20000
+    }
+  ],
+  "schedules": [
+    {
+      "key": "duck.sync.ducklog.token_maintenance",
+      "scheduleKind": "interval",
+      "scheduleValue": "1m",
+      "handler": "sync.tick",
+      "enabledByDefault": true
+    }
+  ],
+  "configSchema": [
+    {
+      "key": "client_id",
+      "label": "Client ID",
+      "type": "string",
+      "required": true,
+      "group": "1. 连接",
+      "helpText": "Ducklog 后台 → 设置 → Developer Apps 新建应用：类型选 Public client，勾选启用 Device code flow，回调地址留空，创建后复制 Client ID 填到这里。"
+    },
+    {
+      "key": "client_secret",
+      "label": "Client Secret",
+      "type": "secret",
+      "required": false,
+      "group": "1. 连接",
+      "helpText": "仅 Confidential（机密）客户端需要；Public 客户端留空即可，设备码授权不需要密钥。"
+    },
+    {
+      "key": "api_domain",
+      "label": "API 域名",
+      "type": "url",
+      "required": false,
+      "group": "1. 连接",
+      "helpText": "留空使用 https://ducklog-api.feifeiduck.cn（scrobble 与观看历史都打这个域名）。"
+    },
+    {
+      "key": "auth_domain",
+      "label": "授权域名",
+      "type": "url",
+      "required": false,
+      "group": "1. 连接",
+      "helpText": "留空使用 https://ducklog.feifeiduck.cn（设备码申请与令牌兑换走这个域名）。"
+    },
+    {
+      "key": "auto_device_login",
+      "label": "设备码自动授权（令牌模式）",
+      "type": "boolean",
+      "required": false,
+      "group": "2. 授权",
+      "helpText": "勾选＝设备码模式：下方会出现「获取配对码」，点一下就能拿到码并在本页显示。取消勾选＝手动模式，需自己在下面填访问令牌。"
+    },
+    {
+      "key": "pairing_action",
+      "label": "① 获取配对码",
+      "type": "boolean",
+      "required": false,
+      "group": "2. 授权",
+      "showWhen": {
+        "field": "auto_device_login",
+        "equals": true
+      },
+      "helpText": "勾选后保存，插件约 1 分钟内申请一枚新配对码，自动写进下面的「配对码」字段，并同时推到通知渠道。"
+    },
+    {
+      "key": "pairing_code",
+      "label": "② 配对码",
+      "type": "string",
+      "required": false,
+      "group": "2. 授权",
+      "showWhen": {
+        "field": "auto_device_login",
+        "equals": true
+      },
+      "helpText": "插件自动写入的 8 位码。打开 ③ 里的网址，把它输进去即可绑定；授权成功后这里会自动清空。"
+    },
+    {
+      "key": "pairing_url",
+      "label": "③ 激活网址",
+      "type": "string",
+      "required": false,
+      "group": "2. 授权",
+      "showWhen": {
+        "field": "auto_device_login",
+        "equals": true
+      },
+      "helpText": "把这里的网址复制到浏览器打开，输入 ② 的配对码完成授权；手机可以扫下方二维码。"
+    },
+    {
+      "key": "pairing_state",
+      "label": "④ 授权状态",
+      "type": "string",
+      "required": false,
+      "group": "2. 授权",
+      "showWhen": {
+        "field": "auto_device_login",
+        "equals": true
+      },
+      "helpText": "待激活 / 已授权 / 已过期等状态由插件自动维护，只读展示，改它没有意义。"
+    },
+    {
+      "key": "access_token",
+      "label": "访问令牌（可选，手动填）",
+      "type": "secret",
+      "required": false,
+      "group": "2. 授权",
+      "helpText": "一般留空交给设备码授权；只有已有令牌想直接接管时才填。填过并被 Ducklog 拒绝的旧值不会反复覆盖。"
+    },
+    {
+      "key": "refresh_token",
+      "label": "刷新令牌（可选，手动填）",
+      "type": "secret",
+      "required": false,
+      "group": "2. 授权",
+      "helpText": "访问令牌 24 小时过期；填了刷新令牌才能自动续期（90 天有效）。设备码授权成功后插件会自动保存刷新令牌到私有 KV。"
+    },
+    {
+      "key": "scrobble_enabled",
+      "label": "同步播放进度（scrobble）",
+      "type": "boolean",
+      "required": false,
+      "group": "3. 同步策略",
+      "helpText": "开启后播放开始/暂停/结束会写入 Ducklog 的观看进度。"
+    },
+    {
+      "key": "history_on_played",
+      "label": "「标记已看」写入观看历史",
+      "type": "boolean",
+      "required": false,
+      "group": "3. 同步策略",
+      "helpText": "开启后在 FBZ 里点「标记为已看」会写入 Ducklog 观看历史。"
+    },
+    {
+      "key": "progress_throttle_minutes",
+      "label": "进度上报最小间隔（分钟）",
+      "type": "number",
+      "required": false,
+      "group": "3. 同步策略",
+      "helpText": "默认 10。只对周期性的播放进度去抖，开始/暂停/结束不受影响；填 0 表示不限流。"
+    },
+    {
+      "key": "history_dedupe_minutes",
+      "label": "「标记已看」去重窗口（分钟）",
+      "type": "number",
+      "required": false,
+      "group": "3. 同步策略",
+      "helpText": "默认 1440（24 小时）。窗口内重复标记同一集直接跳过，避免 Ducklog 里堆重复历史；填 0 关闭去重。"
+    },
+    {
+      "key": "fbz_base_url",
+      "label": "FBZ 地址",
+      "type": "url",
+      "required": false,
+      "group": "4. 高级",
+      "helpText": "插件调用宿主 KV、通知、条目详情用。与 FBZ 同容器网络时填 http://127.0.0.1:8080；留空则读环境变量 FBZ_BASE_URL。"
+    },
+    {
+      "key": "notify_channel",
+      "label": "通知频道",
+      "type": "string",
+      "required": false,
+      "group": "4. 高级",
+      "helpText": "留空时自动使用 playback.all 频道，配对码与告警推到该频道已启用的目标（如 Telegram）。配对码同时写入后台「通知请求」页与后端日志。"
+    },
+    {
+      "key": "fbz_admin_token",
+      "label": "FBZ 管理员令牌",
+      "type": "secret",
+      "required": false,
+      "group": "4. 高级",
+      "helpText": "在 FBZ「API 令牌」页新建 admin 作用域令牌后粘贴到这里。有它插件才能把配对码与激活网址自动写回上面几个字段；不填则只能看通知请求页与日志。"
+    }
+  ],
+  "uiBlocks": [
+    {
+      "id": "ducklog_logs",
+      "type": "alert",
+      "title": "运行状态在哪看",
+      "props": {
+        "tone": "info",
+        "message": "配对码就在本页看：①勾选「获取配对码」并保存；②约 1 分钟后「配对码」字段自动出现 8 位码，旁边同时给出激活网址；③打开 https://ducklog.feifeiduck.cn/activate 输入该码即完成绑定。授权成功后字段自动清空并显示「已授权」。"
+      }
+    },
+    {
+      "id": "ducklog_metrics",
+      "type": "metrics",
+      "title": "能力概览",
+      "props": {
+        "items": [
+          {
+            "label": "同步事件",
+            "value": "7 类",
+            "hint": "播放开始/暂停/进度/结束 + scrobble + 标记已看 + 定时任务"
+          },
+          {
+            "label": "授权方式",
+            "value": "设备码",
+            "hint": "Public client + Device code flow，无需回调服务器"
+          },
+          {
+            "label": "令牌有效期",
+            "value": "24h / 90d",
+            "hint": "访问令牌 24 小时，刷新令牌 90 天，自动续期"
+          },
+          {
+            "label": "ID 映射",
+            "value": "TMDB",
+            "hint": "Ducklog 的 ids.trakt 等于 TMDB ID"
+          }
+        ]
+      }
+    },
+    {
+      "id": "ducklog_start",
+      "type": "table",
+      "title": "配置到能用：4 步",
+      "props": {
+        "columns": [
+          {
+            "key": "step",
+            "label": "步骤"
+          },
+          {
+            "key": "detail",
+            "label": "怎么做"
+          }
+        ],
+        "rows": [
+          {
+            "step": "1. 建应用",
+            "detail": "Ducklog 后台 → 设置 → Developer Apps：类型 Public client，勾选启用 Device code flow，回调地址留空，复制 Client ID"
+          },
+          {
+            "step": "2. 填配置",
+            "detail": "在下方表单「1. 连接」填 Client ID，「4. 高级」填 FBZ 地址 http://127.0.0.1:8080，「2. 授权」「3. 同步策略」按需开关，点保存即生效（无需重启）"
+          },
+          {
+            "step": "3. 配对",
+            "detail": "在「2. 授权」勾选「① 获取配对码」并保存，约 1 分钟内「② 配对码」自动出现，旁边就是「③ 激活网址」；打开该网址输入 8 位码即可"
+          },
+          {
+            "step": "4. 验证",
+            "detail": "「④ 授权状态」变成「已授权，令牌有效」即完成；之后在 FBZ 播放或点「标记已看」就会同步到 Ducklog"
+          }
+        ]
+      }
+    },
+    {
+      "id": "ducklog_qr",
+      "type": "qr",
+      "title": "授权页二维码",
+      "props": {
+        "content": "https://ducklog.feifeiduck.cn/activate",
+        "hint": "手机扫码打开 Ducklog 授权页，输入本页自动写出的 8 位配对码即可完成绑定。"
+      }
+    },
+    {
+      "id": "ducklog_scope",
+      "type": "table",
+      "title": "同步范围",
+      "props": {
+        "columns": [
+          {
+            "key": "event",
+            "label": "FBZ 事件"
+          },
+          {
+            "key": "target",
+            "label": "Ducklog 接口"
+          }
+        ],
+        "rows": [
+          {
+            "event": "playback.started",
+            "target": "POST /scrobble/start"
+          },
+          {
+            "event": "playback.paused / progress",
+            "target": "POST /scrobble/pause（进度按阈值去抖）"
+          },
+          {
+            "event": "playback.stopped / scrobble",
+            "target": "POST /scrobble/stop（≥80% 由 Ducklog 记为已看）"
+          },
+          {
+            "event": "user.item.played",
+            "target": "POST /sync/history"
+          },
+          {
+            "event": "scheduler.tick（每 1 分钟）",
+            "target": "令牌校验 + 续期 + 设备码轮询"
+          }
+        ]
+      }
+    },
+    {
+      "id": "ducklog_notes",
+      "type": "alert",
+      "title": "ID 约定与跳过规则",
+      "props": {
+        "tone": "info",
+        "message": "Ducklog 的 ids.trakt 就等于 TMDB ID：电影走 tmdbId，剧集走「剧集 TMDB + 季 + 集」。事件里缺 ID 时插件会按 itemId 调宿主条目详情补齐；仍补不到就跳过并在日志记 missing_tmdb_id，绝不写脏数据。"
+      }
+    }
+  ]
+}
