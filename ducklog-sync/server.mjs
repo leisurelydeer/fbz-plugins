@@ -4,7 +4,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 
 const PLUGIN_ID = "duck.sync.ducklog";
-const VERSION = "1.2.5";
+const VERSION = "1.2.6";
 const DEFAULT_API_DOMAIN = "https://ducklog-api.feifeiduck.cn";
 const DEFAULT_AUTH_DOMAIN = "https://ducklog.feifeiduck.cn";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;

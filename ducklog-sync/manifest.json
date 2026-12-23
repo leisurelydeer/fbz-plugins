@@ -1,10 +1,10 @@
 {
   "id": "duck.sync.ducklog",
   "name": "Ducklog 观影同步",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "apiVersion": "1",
   "runtime": "http",
-  "entrypoint": "http://127.0.0.1:19190/hook",
+  "entrypoint": "http://host.docker.internal:19190/hook",
   "description": "把 FBZ 的播放开始/暂停/进度/结束与「标记已看」同步到 Ducklog（Trakt API v2 兼容）。真实播放事件只带条目 ID 时自动向上解析剧集层级与 TMDB，令牌设备码授权一次后自动续期，无需手工维护。",
   "permissions": [
     {
@@ -220,7 +220,7 @@
       "type": "url",
       "required": false,
       "group": "4. 高级",
-      "helpText": "插件调用宿主 KV、通知、条目详情用。与 FBZ 同容器网络时填 http://127.0.0.1:8080；留空则读环境变量 FBZ_BASE_URL。"
+      "helpText": "插件调用宿主 KV、通知、条目详情用。独立容器运行时填 http://host.docker.internal:8080；留空则读环境变量 FBZ_BASE_URL。"
     },
     {
       "key": "notify_channel",
@@ -300,7 +300,7 @@
           },
           {
             "step": "2. 填配置",
-            "detail": "在下方表单「1. 连接」填 Client ID，「4. 高级」填 FBZ 地址 http://127.0.0.1:8080，「2. 授权」「3. 同步策略」按需开关，点保存即生效（无需重启）"
+            "detail": "在下方表单「1. 连接」填 Client ID，「4. 高级」填 FBZ 地址 http://host.docker.internal:8080，「2. 授权」「3. 同步策略」按需开关，点保存即生效（无需重启）"
           },
           {
             "step": "3. 配对",
