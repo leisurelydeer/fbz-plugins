@@ -4,7 +4,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 
 const PLUGIN_ID = "duck.sync.ducklog";
-const VERSION = "1.2.6";
+const VERSION = "1.2.7";
 const DEFAULT_API_DOMAIN = "https://ducklog-api.feifeiduck.cn";
 const DEFAULT_AUTH_DOMAIN = "https://ducklog.feifeiduck.cn";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -25,6 +25,18 @@ const DEFAULTS = {
   progress_throttle_minutes: 10,
   history_dedupe_minutes: 1440,
 };
+
+// ---------- 与 Ducklog 语义对齐的常量 ----------
+// 文档（/developers → Scrobble）：/scrobble/stop 进度达到账号「播放完成阈值」（默认 80%，Ducklog 网页设置可改）
+// 时服务端自动记一条观看历史；同一集随后还会收到 FBZ 的 user.item.played，再 POST /sync/history
+// 就会出现两条一模一样的历史。响应 JSON 的 action = "scrobble" 表示已记观看、"pause" 表示未达阈值。
+const FALLBACK_WATCHED_THRESHOLD = 80;
+// FBZ 同一次结束会先后派发 playback.stopped 与 playback.scrobble（载荷没有 action 字段），
+// 两条都会走到 stop scrobble：短窗口内同一集只放行一次。
+const STOP_DEDUPE_MS = 15 * 1000;
+// 结束播放时 stopped（→ /scrobble/stop）与 user.item.played 只差几十毫秒：
+// 写 /sync/history 前先等同一集的 stop 落定，避免对方已经记过还再写一条。
+const STOP_SETTLE_MS = 1500;
 
 // ---------- 小工具 ----------
 const trimSlash = (v) => String(v || "").replace(/\/+$/, "");
@@ -736,6 +748,33 @@ function rememberProgress(media, progress) {
     }
   }
 }
+
+// 最近一次 stop scrobble 的落地情况：{ at, progress, done, watched }
+// watched=true 表示 Ducklog 已经因 /scrobble/stop 达到阈值记了观看（409 = 1 小时内已记过）
+const recentStops = new Map();
+
+function beginStop(key, progress) {
+  const rec = { at: Date.now(), progress, done: false, watched: false };
+  recentStops.set(key, rec);
+  if (recentStops.size > 300) {
+    for (const [k, v] of recentStops) if (Date.now() - v.at > 10 * 60 * 1000) recentStops.delete(k);
+  }
+  return rec;
+}
+
+// 等同一集的 stop 落定；返回它是否已经让 Ducklog 记了观看（超时返回 false）
+async function waitWatchedByStop(key, timeoutMs = STOP_SETTLE_MS) {
+  const started = Date.now();
+  let rec = recentStops.get(key);
+  if (rec && Date.now() - rec.at > 10 * 60 * 1000) rec = null;
+  if (rec?.done) return rec.watched;
+  while (Date.now() - started < timeoutMs) {
+    await new Promise((r) => setTimeout(r, 40));
+    rec = recentStops.get(key);
+    if (rec?.done) return rec.watched;
+  }
+  return false;
+}
 // ---------- 观看历史去重 ----------
 // Ducklog 的 /sync/history 不做去重：同一集连点两次「标记已看」会生成两条不同 id 的历史。
 // 这里按条目维度加一层窗口缓存，窗口内重复标记直接跳过，避免把历史写脏。
@@ -823,13 +862,38 @@ async function doScrobble(ctx, action) {
   if (progress <= 0 && (action === "start" || action === "stop")) progress = 0.1;
   if (shouldThrottle(ctx, media, action)) return { skipped: "throttled", action };
 
+  const key = progressKeyOf(media);
+  if (action === "stop") {
+    const prev = recentStops.get(key);
+    if (prev && Date.now() - prev.at < STOP_DEDUPE_MS) {
+      // playback.stopped 与 playback.scrobble 都会走到这里：一次结束只发一次 /scrobble/stop
+      logStatus("scrobble.dedupe", { action, progress, reason: "duplicate_stop" });
+      return { skipped: "duplicate_stop", action, progress };
+    }
+  }
+
   const body = buildScrobbleBody(media, progress);
   if (ctx.dryRun) return { dryRun: true, action, endpoint, progress, body };
 
+  const stopRec = action === "stop" ? beginStop(key, progress) : null;
   const state = await loadState(ctx);
-  if (!state.access_token) return { skipped: "no_token", hint: "等待 Ducklog 设备码授权完成" };
+  if (!state.access_token) {
+    if (stopRec) stopRec.done = true;
+    return { skipped: "no_token", hint: "等待 Ducklog 设备码授权完成" };
+  }
 
   const res = await apiCall(ctx, state, endpoint, { method: "POST", body });
+  // 响应 action=scrobble 表示服务端已按阈值记了观看；409 = 1 小时内已经记过
+  const respAction = res.json && typeof res.json === "object" ? res.json.action : null;
+  const watched =
+    action === "stop" &&
+    (res.status === 409 ||
+      (res.ok &&
+        (typeof respAction === "string" ? respAction === "scrobble" : progress >= FALLBACK_WATCHED_THRESHOLD)));
+  if (stopRec) {
+    stopRec.done = true;
+    stopRec.watched = true === watched;
+  }
   logStatus("scrobble", {
     action,
     endpoint,
@@ -837,13 +901,17 @@ async function doScrobble(ctx, action) {
     tmdb: media.showTmdbId || media.tmdbId,
     status: res.status,
     ok: res.ok,
+    watched,
   });
   if (res.ok) {
     rememberProgress(media, progress);
+    if (watched) await rememberHistory(ctx, key, Date.now());
     return { ok: true, action, progress, tmdb: media.showTmdbId || media.tmdbId };
   }
   if (res.status === 409) {
+    // 1 小时内重复 stop：观看已经记过；写进去重缓存，后续 user.item.played 不再补写历史
     rememberProgress(media, progress);
+    if (action === "stop") await rememberHistory(ctx, key, Date.now());
     return { ok: true, action, duplicate: true };
   }
   logWarn(`scrobble/${action} 失败`, res.status, shortText(res.text));
@@ -852,6 +920,10 @@ async function doScrobble(ctx, action) {
 
 async function doHistory(ctx) {
   if (ctx.config.history_on_played === false) return { skipped: "history_disabled" };
+  // FBZ 的 user.item.played 带 played 字段：取消已看（played=false）不能往 Ducklog 写历史
+  if (ctx.request && ctx.request.played === false) {
+    return { skipped: "unplayed_ignored", itemId: firstOf(ctx.request.itemId, ctx.request.item?.id) || null };
+  }
 
   let media = normalizePlayback(ctx.request);
   if (!ctx.dryRun) media = await enrichFromHost(ctx, media);
@@ -866,15 +938,24 @@ async function doHistory(ctx) {
   const state = await loadState(ctx);
   if (!state.access_token) return { skipped: "no_token" };
 
-  // 窗口内重复标记直接跳过，别在 Ducklog 里堆重复历史
-  if (await shouldSkipHistory(ctx, media)) {
+  const histKey = progressKeyOf(media);
+  const skipDuplicate = (via) => {
     logStatus("history.dedupe", {
+      via,
       tmdb: media.showTmdbId || media.tmdbId,
       season: media.season || null,
       episode: media.episode || null,
     });
     return { skipped: "duplicate_history", tmdb: media.showTmdbId || media.tmdbId };
-  }
+  };
+  // 窗口内重复标记直接跳过，别在 Ducklog 里堆重复历史
+  if (await shouldSkipHistory(ctx, media)) return skipDuplicate("window");
+
+  // 结束播放时 playback.stopped（→ /scrobble/stop 达到阈值已让 Ducklog 记了观看）与
+  // user.item.played（→ 这里）几乎同时到达：先等同一集的 stop 落定，避免再写一条 /sync/history
+  if (await waitWatchedByStop(histKey)) return skipDuplicate("scrobble_stop");
+  // 等待期间并发的另一次标记可能已写入去重缓存，再查一次
+  if (await shouldSkipHistory(ctx, media)) return skipDuplicate("window");
 
   const res = await apiCall(ctx, state, "/sync/history", { method: "POST", body });
   logStatus("history", { status: res.status, ok: res.ok, added: res.json?.added ?? null });
@@ -1190,6 +1271,9 @@ async function doStatus(ctx) {
 const handlers = {
   "playback.start": (ctx) => doScrobble(ctx, "start"),
   "playback.pause": (ctx) => doScrobble(ctx, "pause"),
+  // 从暂停恢复：Ducklog 的 scrobble/start 才是「Now Watching」，不补这一枪的话
+  // 暂停后「正在观看」的进度条会消失（明明还在播）
+  "playback.unpause": (ctx) => doScrobble(ctx, "start"),
   "playback.progress": (ctx) => doScrobble(ctx, "progress"),
   "playback.stop": (ctx) => doScrobble(ctx, "stop"),
   "playback.scrobble": (ctx) => {

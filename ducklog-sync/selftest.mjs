@@ -156,6 +156,37 @@ async function localChecks() {
   });
   check("电影历史组包", movieHistory.json?.result?.body?.movies?.[0]?.ids?.tmdb === 438631, movieHistory.json);
 
+  const unpause = await post({
+    invocation: "async",
+    hookEvent: "playback.unpaused",
+    handler: "playback.unpause",
+    config,
+    dryRun: true,
+    request: {
+      item: {
+        id: "item-2",
+        itemType: "Episode",
+        providerIds: { Tmdb: "62086", TvShow: "1396" },
+        seasonNumber: 1,
+        episodeNumber: 2,
+      },
+      positionTicks: 1000000000,
+      runtimeTicks: 2000000000,
+    },
+  });
+  const up = unpause.json?.result;
+  check("暂停恢复 → /scrobble/start", up?.endpoint === "/scrobble/start" && up?.progress === 50, unpause.json);
+
+  const unplayed = await post({
+    invocation: "async",
+    hookEvent: "user.item.played",
+    handler: "history.played",
+    config,
+    dryRun: true,
+    request: { item: { id: "item-1", itemType: "Movie", providerIds: { tmdb: 438631 } }, played: false },
+  });
+  check("取消已看 played=false 不写历史", unplayed.json?.result?.skipped === "unplayed_ignored", unplayed.json);
+
   const tick = await post({ invocation: "async", hookEvent: "scheduler.tick", handler: "sync.tick", config, request: {} });
   check("无令牌时计划任务给提示", typeof tick.json?.result?.hint === "string", tick.json);
 

@@ -4,7 +4,7 @@
 
 | 插件 ID | 名称 | 版本 | Hook | 说明 |
 | --- | --- | --- | --- | --- |
-| `duck.sync.ducklog` | Ducklog 观影同步 | 1.2.6 | 7 | 播放/标记已看同步到 Ducklog，令牌自动续期 |
+| `duck.sync.ducklog` | Ducklog 观影同步 | 1.2.7 | 8 | 播放/标记已看同步到 Ducklog，令牌自动续期 |
 
 ## 仓库结构
 
@@ -16,7 +16,7 @@
 │   ├── selftest.mjs         # 离线自检
 │   └── 使用教程.md
 └── releases/                # 可直接安装的发行包
-    └── duck.sync.ducklog-1.2.6.zip
+    └── duck.sync.ducklog-1.2.7.zip
 ```
 
 ## 安装（两步）
@@ -59,7 +59,7 @@ docker run -d --name ducklog-sync \
 
 ```bash
 curl -s http://127.0.0.1:19190/health
-# {"ok":true,"pluginId":"duck.sync.ducklog","version":"1.2.6"}
+# {"ok":true,"pluginId":"duck.sync.ducklog","version":"1.2.7"}
 
 docker exec fbz curl -s http://host.docker.internal:19190/health
 ```

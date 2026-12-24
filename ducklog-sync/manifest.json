@@ -1,7 +1,7 @@
 {
   "id": "duck.sync.ducklog",
   "name": "Ducklog 观影同步",
-  "version": "1.2.6",
+  "version": "1.2.7",
   "apiVersion": "1",
   "runtime": "http",
   "entrypoint": "http://host.docker.internal:19190/hook",
@@ -34,6 +34,12 @@
     {
       "event": "playback.paused",
       "handler": "playback.pause",
+      "mode": "async",
+      "timeoutMs": 10000
+    },
+    {
+      "event": "playback.unpaused",
+      "handler": "playback.unpause",
       "mode": "async",
       "timeoutMs": 10000
     },
