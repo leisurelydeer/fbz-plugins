@@ -607,6 +607,48 @@ async function multiUserChecks() {
   );
   check("未填专用 Client 的账号仍用全局 Client", issued[0]?.codeClient === "selftest-client" && issued[0]?.tokenClient === "selftest-client", issued[0]);
 
+  // 一次给多个新人取码（逗号/空格分隔），已绑定的自动跳过
+  authorized = false;
+  cfg.pairing_user = "alice, dave  erin";
+  cfg.pairing_client_id = "";
+  const beforeMulti = notes.length;
+  const multiTick = await tick();
+  const devs = kv["duck.state"]?.account_devices || {};
+  check("多人取码：一次给名单里未绑定的用户各发一枚码", Boolean(devs["name:dave"]?.user_code) && Boolean(devs["name:erin"]?.user_code), Object.keys(devs));
+  check("多人取码：已绑定的用户自动跳过", multiTick?.result?.account_devices?.["name:alice"]?.skipped === "already_bound" && !devs["name:alice"], multiTick?.result?.account_devices?.["name:alice"]);
+  check(
+    "多人取码：每人一条带用户名的通知",
+    notes.length === beforeMulti + 2 && notes.slice(-2).some((n) => /dave/.test(n.title || "")) && notes.slice(-2).some((n) => /erin/.test(n.title || "")),
+    notes.slice(-2).map((n) => n.title),
+  );
+  const beforeMultiAgain = notes.length;
+  await tick();
+  check("多人名单卡在 true 时不重复发码/通知", notes.length === beforeMultiAgain && Boolean(kv["duck.state"]?.account_devices?.["name:dave"]), notes.length);
+
+  // 不在名单里、但没绑定的用户：auto_pair_new_users 打开时首次播放自动取码
+  authorized = true;
+  cfg.pairing_action = false;
+  cfg.pairing_user = "";
+  cfg.auto_pair_new_users = true;
+  cfg.unmapped_use_default = false;
+  await tick();
+  const uuidG = "22222222-2222-2222-2222-222222222222";
+  const ginaStop = await send("playback.stop", "playback.stopped", {
+    item: { id: "item-g1", itemType: "Movie", title: "自动取码影片", providerIds: { Tmdb: "601" } },
+    userId: uuidG,
+    username: "gina",
+    positionTicks: 10000000000,
+    runtimeTicks: 93000000000,
+  });
+  check("自动取码：未配对用户的事件按策略跳过但排队", ginaStop?.result?.skipped === "unmapped_user" && Boolean(kv["duck.state"]?.auto_pair_queue?.[`id:${uuidG}`]), kv["duck.state"]?.auto_pair_queue);
+  const beforeGina = notes.length;
+  await tick();
+  check("自动取码：下一轮给该用户出码", kv["duck.state"]?.account_devices?.[`id:${uuidG}`]?.user_code && notes.length === beforeGina + 1 && /gina/.test(notes[notes.length - 1]?.title || ""), notes[notes.length - 1]);
+  await tick();
+  check("自动取码：授权成功后建好账号令牌", Boolean(kv["duck.state"]?.accounts?.[`id:${uuidG}`]?.access_token), kv["duck.state"]?.accounts?.[`id:${uuidG}`]);
+  await tick();
+  check("自动取码：绑定后清出队列", !kv["duck.state"]?.auto_pair_queue?.[`id:${uuidG}`], kv["duck.state"]?.auto_pair_queue);
+
   mock.closeAllConnections?.();
   mock.close();
 }

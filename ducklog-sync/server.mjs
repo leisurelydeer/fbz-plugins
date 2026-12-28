@@ -4,7 +4,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 
 const PLUGIN_ID = "duck.sync.ducklog";
-const VERSION = "1.2.12";
+const VERSION = "1.2.13";
 const DEFAULT_API_DOMAIN = "https://ducklog-api.feifeiduck.cn";
 const DEFAULT_AUTH_DOMAIN = "https://ducklog.feifeiduck.cn";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -26,6 +26,8 @@ const DEFAULTS = {
   history_dedupe_minutes: 1440,
   // 没单独绑定 Ducklog 账号的用户：true=沿用默认账号（现状），false=跳过不记
   unmapped_use_default: true,
+  // 首次看到未配对用户时自动为其取配对码（默认关闭，由管理员在配置页打开）
+  auto_pair_new_users: false,
 };
 
 // ---------- 与 Ducklog 语义对齐的常量 ----------
@@ -42,6 +44,8 @@ const STOP_SETTLE_MS = 1500;
 // 设备码授权防刷：异常轮询后的换码退避，以及同一条通知的最短重复间隔
 const DEVICE_RENEW_BACKOFF_MS = 5 * 60 * 1000;
 const NOTIFY_DEDUPE_MS = 60 * 60 * 1000;
+// 自动取码的用户如果没在有效期内输码，最多每 30 分钟再补一枚，避免刷通知
+const AUTO_PAIR_RETRY_MS = 30 * 60 * 1000;
 
 // ---------- 小工具 ----------
 const trimSlash = (v) => String(v || "").replace(/\/+$/, "");
@@ -1133,6 +1137,17 @@ function userTargetKey(raw) {
   return `name:${t.toLowerCase()}`;
 }
 
+// 「配对目标用户」可以一次填多个：逗号/空格/换行分隔，去重后排序作为 ack 值
+function parsePairingTargets(raw) {
+  const keys = String(raw || "")
+    .split(/[,，;；\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((t) => userTargetKey(t))
+    .filter(Boolean);
+  return [...new Set(keys)].sort();
+}
+
 function ensureAccounts(state) {
   if (!state.accounts || typeof state.accounts !== "object" || Array.isArray(state.accounts)) state.accounts = {};
   return state.accounts;
@@ -1234,6 +1249,26 @@ async function backfillAccount(ctx, state, sel) {
   if (dirty) await saveState(ctx, state);
 }
 
+// 打开「首次播放自动取码」时，把没绑定的 FBZ 用户排进队列，由定时任务统一发设备码
+async function maybeQueueAutoPair(ctx, state, sel) {
+  if (!sel || sel.key || !sel.ident) return;
+  if (ctx.config.auto_pair_new_users !== true) return;
+  const accounts = ensureAccounts(state);
+  const matched = findAccountKey(state, sel.ident);
+  if (matched && accounts[matched]?.access_token && accounts[matched]?.needs_reauth !== true) return;
+  const idKey = sel.ident.uid ? `id:${sel.ident.uid.toLowerCase()}` : sel.ident.uname ? `name:${sel.ident.uname.toLowerCase()}` : "";
+  if (!idKey) return;
+  if (accounts[idKey]?.access_token && accounts[idKey]?.needs_reauth !== true) return;
+  if (!state.auto_pair_queue || typeof state.auto_pair_queue !== "object") state.auto_pair_queue = {};
+  if (state.auto_pair_queue[idKey]) return;
+  state.auto_pair_queue[idKey] = { at: Date.now(), username: sel.ident.uname || null, user_id: sel.ident.uid || null };
+  const acct = ensureAccount(state, idKey);
+  if (sel.ident.uname && !acct.username) acct.username = sel.ident.uname;
+  if (sel.ident.uid && !acct.user_id) acct.user_id = sel.ident.uid;
+  await saveState(ctx, state);
+  logStatus("auto_pair.queued", { account: idKey, user: sel.ident.uname || sel.ident.uid });
+}
+
 // ---------- 核心动作 ----------
 async function doScrobble(ctx, action) {
   if (ctx.config.scrobble_enabled === false) return { skipped: "scrobble_disabled" };
@@ -1255,10 +1290,12 @@ async function doScrobble(ctx, action) {
     state = await loadState(ctx);
     sel = resolveSyncAccount(ctx, state);
     if (sel.skipped) {
+      await maybeQueueAutoPair(ctx, state, { key: "", ident: sel.ident });
       logStatus("account.skip", { reason: sel.skipped, user: sel.ident.uname || sel.ident.uid || null });
       return { skipped: sel.skipped, user: sel.ident.uname || sel.ident.uid || null };
     }
     if (sel.acct) await backfillAccount(ctx, state, sel);
+    else await maybeQueueAutoPair(ctx, state, sel);
   }
   const key = sel.key ? `${sel.key}|${progressKeyOf(media)}` : progressKeyOf(media);
 
@@ -1366,10 +1403,12 @@ async function doHistory(ctx) {
   const state = await loadState(ctx);
   const sel = resolveSyncAccount(ctx, state);
   if (sel.skipped) {
+    await maybeQueueAutoPair(ctx, state, { key: "", ident: sel.ident });
     logStatus("account.skip", { reason: sel.skipped, user: sel.ident.uname || sel.ident.uid || null });
     return { skipped: sel.skipped, user: sel.ident.uname || sel.ident.uid || null };
   }
   if (sel.acct) await backfillAccount(ctx, state, sel);
+  else await maybeQueueAutoPair(ctx, state, sel);
   if (sel.key ? !sel.acct?.access_token : !state.access_token) {
     if (sel.key) {
       await notifyOnce(
@@ -1588,7 +1627,8 @@ async function doTick(ctx) {
   // 都重新申请设备码并推一条通知（诊断包里 49 个 tick → 49 条通知的根因）。
   // 改为本地 ack：一次勾选只处理一次，配置被重置为 false 后才允许下次取码。
   const pairingWanted = ctx.config.pairing_action === true;
-  const targetKey = userTargetKey(ctx.config.pairing_user);
+  const targetKeys = parsePairingTargets(ctx.config.pairing_user);
+  const ackValue = targetKeys.join(",");
   // 1.2.11 的布尔 ack 升级成「已处理的目标」字符串（"" = 默认账号）
   if (state.pairing_handled_target === undefined && state.pairing_action_ack === true) {
     state.pairing_handled_target = "";
@@ -1601,20 +1641,33 @@ async function doTick(ctx) {
       await saveState(ctx, state);
       logStatus("pairing.ack.reset", { reason: "config_cleared" });
     }
-  } else if (state.pairing_handled_target === targetKey) {
+  } else if (state.pairing_handled_target === ackValue) {
     if (state.pairing_stuck_logged !== true) {
       state.pairing_stuck_logged = true;
       await saveState(ctx, state);
-      logStatus("pairing.action.ignored", { reason: "already_handled_config_stuck_true", target: targetKey || "(default)" });
+      logStatus("pairing.action.ignored", {
+        reason: "already_handled_config_stuck_true",
+        target: ackValue || "(default)",
+      });
     }
-  } else if (targetKey) {
-    // 指定了用户（多用户）：给这个用户单独申请设备码，绑定他自己的 Ducklog 账号
-    const d = state.account_devices && state.account_devices[targetKey];
-    const pendingValid = d?.device_code && Date.parse(d.expires_at || 0) > Date.now();
-    summary.account_device = pendingValid
-      ? await announceAccountDevice(ctx, state, targetKey)
-      : await startAccountDevice(ctx, state, targetKey);
-    state.pairing_handled_target = targetKey;
+  } else if (targetKeys.length) {
+    // 指定了用户（可多个）：给名单里每个人各自申请设备码，绑定各自的 Ducklog 账号
+    if (!summary.account_devices) summary.account_devices = {};
+    for (const key of targetKeys) {
+      const acct = ensureAccount(state, key);
+      const exp = acct.expires_at ? Date.parse(acct.expires_at) : 0;
+      if (acct.access_token && acct.needs_reauth !== true && exp && exp > Date.now() + 60 * 1000) {
+        // 已经绑定好且令牌有效：不重复发码
+        summary.account_devices[key] = { skipped: "already_bound", account: key, user: accountLabel(state, key) };
+        continue;
+      }
+      const d = state.account_devices && state.account_devices[key];
+      const pendingValid = d?.device_code && Date.parse(d.expires_at || 0) > Date.now();
+      summary.account_devices[key] = pendingValid
+        ? await announceAccountDevice(ctx, state, key)
+        : await startAccountDevice(ctx, state, key);
+    }
+    state.pairing_handled_target = ackValue;
     state.pairing_action_ack = false;
     await saveState(ctx, state);
     return summary;
@@ -1672,6 +1725,37 @@ async function doTick(ctx) {
       const polled = await pollAccountDevice(ctx, state, key);
       if (!summary.account_devices) summary.account_devices = {};
       summary.account_devices[key] = polled;
+    }
+  }
+
+  // 自动取码模式：首次播放出现过的未配对用户，由这里补设备码（每人最多 30 分钟一次）
+  if (ctx.config.auto_pair_new_users === true && state.auto_pair_queue && typeof state.auto_pair_queue === "object") {
+    for (const [key, q] of Object.entries(state.auto_pair_queue)) {
+      const boundKey = findAccountKey(state, { uid: q?.user_id || "", uname: q?.username || "" }) || (state.accounts?.[key] ? key : null);
+      const bAcct = boundKey ? state.accounts[boundKey] : null;
+      if (bAcct?.access_token && bAcct.needs_reauth !== true) {
+        delete state.auto_pair_queue[key];
+        await saveState(ctx, state);
+        logStatus("auto_pair.bound", { account: boundKey, user: accountLabel(state, boundKey) });
+        continue;
+      }
+      if (Date.now() - Number(q?.at || 0) > 24 * 3600 * 1000) {
+        delete state.auto_pair_queue[key];
+        await saveState(ctx, state);
+        logStatus("auto_pair.expired", { account: key });
+        continue;
+      }
+      const d = state.account_devices && state.account_devices[key];
+      if (d?.device_code && Date.parse(d.expires_at || 0) > Date.now()) continue;
+      const acct = state.accounts?.[key];
+      const lastAt = acct?.auto_pair_requested_at ? Date.parse(acct.auto_pair_requested_at) : 0;
+      if (lastAt && Date.now() - lastAt < AUTO_PAIR_RETRY_MS) continue;
+      const a = ensureAccount(state, key);
+      if (q?.username && !a.username) a.username = q.username;
+      if (q?.user_id && !a.user_id) a.user_id = q.user_id;
+      a.auto_pair_requested_at = new Date().toISOString();
+      if (!summary.account_devices) summary.account_devices = {};
+      summary.account_devices[key] = await startAccountDevice(ctx, state, key);
     }
   }
 

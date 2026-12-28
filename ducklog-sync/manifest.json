@@ -1,7 +1,7 @@
 {
   "id": "duck.sync.ducklog",
   "name": "Ducklog 观影同步",
-  "version": "1.2.12",
+  "version": "1.2.13",
   "apiVersion": "1",
   "runtime": "http",
   "entrypoint": "http://host.docker.internal:19190/hook",
@@ -129,6 +129,14 @@
       "helpText": "勾选＝设备码模式：下方会出现「获取配对码」，点一下就能拿到码并在本页显示。取消勾选＝手动模式，需自己在下面填访问令牌。"
     },
     {
+      "key": "pairing_user",
+      "label": "配对目标用户（可多个，默认账号留空）",
+      "type": "string",
+      "required": false,
+      "group": "2. 授权",
+      "helpText": "填 FBZ 用户名或用户 ID，多个用逗号/空格分隔（如 alice, bob, 3f2a…）。留空＝「① 获取配对码」只给默认账号取码；填了＝给名单里还没绑定的人各自取码。"
+    },
+    {
       "key": "pairing_action",
       "label": "① 获取配对码",
       "type": "boolean",
@@ -138,7 +146,7 @@
         "field": "auto_device_login",
         "equals": true
       },
-      "helpText": "勾选后保存，插件约 1 分钟内申请一枚新配对码，自动写进下面的「配对码」字段，并同时推到通知渠道。"
+      "helpText": "勾选保存后约 1 分钟，为上面填的用户（或默认账号）生成配对码；同一个名单只处理一次，已绑定的用户自动跳过。"
     },
     {
       "key": "pairing_code",
@@ -150,7 +158,7 @@
         "field": "auto_device_login",
         "equals": true
       },
-      "helpText": "插件自动写入的 8 位码。打开 ③ 里的网址，把它输进去即可绑定；授权成功后这里会自动清空。"
+      "helpText": "插件自动写入的 8 位码（多人取码时是最近生成的那个；通知标题里带用户名）。"
     },
     {
       "key": "pairing_url",
@@ -193,11 +201,51 @@
       "helpText": "访问令牌 24 小时过期；填了刷新令牌才能自动续期（90 天有效）。设备码授权成功后插件会自动保存刷新令牌到私有 KV。"
     },
     {
+      "key": "user_accounts",
+      "label": "已绑定用户（自动维护）",
+      "type": "string",
+      "required": false,
+      "group": "3. 多用户",
+      "helpText": "插件自动写入：已单独绑定的用户及各自 Ducklog 令牌到期时间。只读展示，改它没有意义。"
+    },
+    {
+      "key": "auto_pair_new_users",
+      "label": "首次播放自动为未配对用户取码",
+      "type": "boolean",
+      "required": false,
+      "group": "3. 多用户",
+      "helpText": "勾选后：某个未配对用户第一次播放/标记已看时，自动为其申请配对码并推通知（标题带用户名）；同一个用户 30 分钟内最多补一次码。"
+    },
+    {
+      "key": "unmapped_use_default",
+      "label": "未配对用户沿用默认账号",
+      "type": "boolean",
+      "required": false,
+      "group": "3. 多用户",
+      "helpText": "勾选（默认）：没单独配对的人继续记到默认账号；不勾：只同步已单独配对的用户，其他人跳过（日志 account.skip）。"
+    },
+    {
+      "key": "pairing_client_id",
+      "label": "该用户专用 Client ID（可选）",
+      "type": "string",
+      "required": false,
+      "group": "3. 多用户",
+      "helpText": "只有给某人单独建了 Ducklog 应用才填；留空沿用「1. 连接」的 Client ID。一次给多人取码时，本项应用到这一批用户。"
+    },
+    {
+      "key": "pairing_client_secret",
+      "label": "该用户专用 Client Secret（可选）",
+      "type": "secret",
+      "required": false,
+      "group": "3. 多用户",
+      "helpText": "该用户的应用是 Confidential 客户端时才需要；留空沿用全局 Client Secret。"
+    },
+    {
       "key": "scrobble_enabled",
       "label": "同步播放进度（scrobble）",
       "type": "boolean",
       "required": false,
-      "group": "3. 同步策略",
+      "group": "4. 同步策略",
       "helpText": "开启后播放开始/暂停/结束会写入 Ducklog 的观看进度。"
     },
     {
@@ -205,7 +253,7 @@
       "label": "「标记已看」写入观看历史",
       "type": "boolean",
       "required": false,
-      "group": "3. 同步策略",
+      "group": "4. 同步策略",
       "helpText": "开启后在 FBZ 里点「标记为已看」会写入 Ducklog 观看历史。"
     },
     {
@@ -213,7 +261,7 @@
       "label": "进度上报最小间隔（分钟）",
       "type": "number",
       "required": false,
-      "group": "3. 同步策略",
+      "group": "4. 同步策略",
       "helpText": "默认 10。只对周期性的播放进度去抖，开始/暂停/结束不受影响；填 0 表示不限流。"
     },
     {
@@ -221,7 +269,7 @@
       "label": "「标记已看」去重窗口（分钟）",
       "type": "number",
       "required": false,
-      "group": "3. 同步策略",
+      "group": "4. 同步策略",
       "helpText": "默认 1440（24 小时）。窗口内重复标记同一集直接跳过，避免 Ducklog 里堆重复历史；填 0 关闭去重。"
     },
     {
@@ -229,7 +277,7 @@
       "label": "FBZ 地址",
       "type": "url",
       "required": false,
-      "group": "4. 高级",
+      "group": "5. 高级",
       "helpText": "插件调用宿主 KV、通知、条目详情用。独立容器运行时填 http://host.docker.internal:8080；留空则读环境变量 FBZ_BASE_URL。"
     },
     {
@@ -237,7 +285,7 @@
       "label": "通知频道",
       "type": "string",
       "required": false,
-      "group": "4. 高级",
+      "group": "5. 高级",
       "helpText": "留空时自动使用 playback.all 频道，配对码与告警推到该频道已启用的目标（如 Telegram）。配对码同时写入后台「通知请求」页与后端日志。"
     },
     {
@@ -245,48 +293,8 @@
       "label": "FBZ 管理员令牌",
       "type": "secret",
       "required": false,
-      "group": "4. 高级",
+      "group": "5. 高级",
       "helpText": "在 FBZ「API 令牌」页新建 admin 作用域令牌后粘贴到这里。有它插件才能把配对码与激活网址自动写回上面几个字段；不填则只能看通知请求页与日志。"
-    },
-    {
-      "key": "pairing_user",
-      "label": "配对目标用户（留空=默认账号）",
-      "type": "string",
-      "required": false,
-      "group": "5. 多用户",
-      "helpText": "填 FBZ 用户名或用户 ID（如 alice 或 8228294f-…），保存后再勾选「① 获取配对码」，码就绑定到这个用户自己的 Ducklog 账号。留空＝原来的默认账号。"
-    },
-    {
-      "key": "pairing_client_id",
-      "label": "该用户的 Client ID（可选）",
-      "type": "string",
-      "required": false,
-      "group": "5. 多用户",
-      "helpText": "只有该用户单独建了 Ducklog 应用时才填；留空沿用「1. 连接」的 Client ID（一个应用绑定多个账号时用全局那个）。"
-    },
-    {
-      "key": "pairing_client_secret",
-      "label": "该用户的 Client Secret（可选）",
-      "type": "secret",
-      "required": false,
-      "group": "5. 多用户",
-      "helpText": "该用户的应用是 Confidential 客户端时才需要；留空沿用全局 Client Secret。"
-    },
-    {
-      "key": "unmapped_use_default",
-      "label": "未配对用户沿用默认账号",
-      "type": "boolean",
-      "required": false,
-      "group": "5. 多用户",
-      "helpText": "勾选（默认）：没有单独配对的用户继续同步到默认账号；不勾：只同步已单独配对的用户，其他用户直接跳过。"
-    },
-    {
-      "key": "user_accounts",
-      "label": "已配对用户（自动维护）",
-      "type": "string",
-      "required": false,
-      "group": "5. 多用户",
-      "helpText": "插件自动写入：已单独配对的用户与令牌到期时间；只读展示，改它没有意义。"
     }
   ],
   "uiBlocks": [
@@ -296,7 +304,7 @@
       "title": "运行状态在哪看",
       "props": {
         "tone": "info",
-        "message": "配对码就在本页看：①勾选「获取配对码」并保存；②约 1 分钟后「配对码」字段自动出现 8 位码，旁边同时给出激活网址；③打开 https://ducklog.feifeiduck.cn/activate 输入该码即完成绑定。授权成功后字段自动清空并显示「已授权」。"
+        "message": "配对码就在本页看：①在「2. 授权」勾选「获取配对码」并保存；②约 1 分钟后出现 8 位码与激活网址；③打开激活网址输入该码即完成绑定。要给多个 FBZ 用户各绑各的账号：在「配对目标用户」填用户名/ID（逗号分隔）再取码，详见「3. 多用户」分组。"
       }
     },
     {
@@ -321,9 +329,9 @@
             "hint": "访问令牌 24 小时，刷新令牌 90 天，自动续期"
           },
           {
-            "label": "ID 映射",
-            "value": "TMDB",
-            "hint": "Ducklog 的 ids.trakt 等于 TMDB ID"
+            "label": "ID 映射 / 多账号",
+            "value": "TMDB + 按用户",
+            "hint": "Ducklog 的 ids.trakt 等于 TMDB ID；可按 FBZ 用户各自绑定 Ducklog 账号"
           }
         ]
       }
@@ -354,7 +362,7 @@
           },
           {
             "step": "3. 配对",
-            "detail": "在「2. 授权」勾选「① 获取配对码」并保存，约 1 分钟内「② 配对码」自动出现，旁边就是「③ 激活网址」；打开该网址输入 8 位码即可"
+            "detail": "在「2. 授权」勾选「① 获取配对码」并保存，约 1 分钟「② 配对码」自动出现；打开「③ 激活网址」输入即可。多人分流：把「配对目标用户」填成 alice, bob（逗号分隔）再取码。"
           },
           {
             "step": "4. 验证",

@@ -1,0 +1,18 @@
+{
+  "scheme": "fbz-plugin-package-v1",
+  "pluginId": "duck.sync.ducklog",
+  "version": "1.2.13",
+  "archive": "duck.sync.ducklog-1.2.13.zip",
+  "archiveBytes": 28850,
+  "archiveSha256": "1e0e96e6459a6c80bb051ffd90c7422b199bd396fd0171daa8bb68fa0239d870",
+  "manifestBytes": 15233,
+  "manifestSha256": "2d30f1a23eadd0045f7830f733dcbd076e4edff478e42fd981f1f4f43b57d8bd",
+  "manifestRawSha256": "2d30f1a23eadd0045f7830f733dcbd076e4edff478e42fd981f1f4f43b57d8bd",
+  "signature": "ed25519:pub-9d9e3c9dd089:086f8b52d00c8cb0b5466f53685dbbbc9628794082fe1c579506820268a7c3a2e4fdb22c621ef27bc3deeae13449014895bcec0db025f696f8a1b8f01b042105",
+  "publisher": {
+    "handle": "shinestars",
+    "keyId": "pub-9d9e3c9dd089",
+    "publicKeyHex": "3149fbcd5122ea0b8a27b129e1774fe1aba95bce58261c98531a2f84acc88559"
+  },
+  "signingString": "fbz-plugin-package-v1\nduck.sync.ducklog\n1.2.13\n1e0e96e6459a6c80bb051ffd90c7422b199bd396fd0171daa8bb68fa0239d870\n2d30f1a23eadd0045f7830f733dcbd076e4edff478e42fd981f1f4f43b57d8bd"
+}
