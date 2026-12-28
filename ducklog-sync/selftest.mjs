@@ -400,6 +400,14 @@ async function multiUserChecks() {
   const notes = [];
   const calls = [];
   const issued = [];
+  const adminValues = {
+    client_id: "selftest-client",
+    pairing_code: "",
+    pairing_url: "",
+    pairing_state: "",
+    pairing_action: true,
+    user_accounts: "",
+  };
   let authorized = false;
   const mock = http.createServer((req, res) => {
     const chunks = [];
@@ -428,6 +436,13 @@ async function multiUserChecks() {
         return send(202, { ok: true });
       }
       if (url.pathname === "/api/plugin/config") return send(200, { values: {} });
+      if (url.pathname === "/api/admin/plugins/duck.sync.ducklog/config") {
+        if (req.method === "PUT") {
+          Object.assign(adminValues, body.values || {});
+          return send(200, { ok: true });
+        }
+        return send(200, { values: adminValues });
+      }
       if (url.pathname.startsWith("/api/admin/plugins/")) return send(401, { error: "AUTH_REQUIRED" });
       if (url.pathname === "/oauth/device/code") {
         const n = issued.length + 1;
@@ -508,6 +523,11 @@ async function multiUserChecks() {
   check("指定用户取码：通知标题带用户名与码", notes.length === 1 && /UCU1/.test(notes[0].title || "") && /alice/.test(notes[0].title || ""), notes);
   check("指定用户取码：设备码挂在该用户名下", kv["duck.state"]?.account_devices?.["name:alice"]?.user_code === "UCU1", kv["duck.state"]?.account_devices);
   check("指定用户取码：不污染默认账号", !kv["duck.state"]?.device, kv["duck.state"]?.device);
+  check(
+    "配置页配对码按用户逐行写回（名字：码）",
+    /alice/.test(adminValues.pairing_code || "") && /UCU1/.test(adminValues.pairing_code || "") && /待激活/.test(adminValues.pairing_state || ""),
+    { code: adminValues.pairing_code, state: adminValues.pairing_state },
+  );
   await tick();
   check("指定用户取码：配置卡 true 不重复换码/通知", notes.length === 1 && kv["duck.state"]?.account_devices?.["name:alice"]?.user_code === "UCU1", notes.length);
 
@@ -621,6 +641,12 @@ async function multiUserChecks() {
     notes.length === beforeMulti + 2 && notes.slice(-2).some((n) => /dave/.test(n.title || "")) && notes.slice(-2).some((n) => /erin/.test(n.title || "")),
     notes.slice(-2).map((n) => n.title),
   );
+  check(
+    "多人配对码都写进配置页（每人一行）",
+    (adminValues.pairing_code || "").split("\n").filter((l) => /dave|erin/.test(l)).length === 2,
+    adminValues.pairing_code,
+  );
+  check("已绑定用户列入配置页已绑定名单", /alice/.test(adminValues.user_accounts || "") && /dave/.test(adminValues.user_accounts || ""), adminValues.user_accounts);
   const beforeMultiAgain = notes.length;
   await tick();
   check("多人名单卡在 true 时不重复发码/通知", notes.length === beforeMultiAgain && Boolean(kv["duck.state"]?.account_devices?.["name:dave"]), notes.length);

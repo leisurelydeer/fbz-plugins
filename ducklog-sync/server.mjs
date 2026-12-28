@@ -4,7 +4,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 
 const PLUGIN_ID = "duck.sync.ducklog";
-const VERSION = "1.2.13";
+const VERSION = "1.2.14";
 const DEFAULT_API_DOMAIN = "https://ducklog-api.feifeiduck.cn";
 const DEFAULT_AUTH_DOMAIN = "https://ducklog.feifeiduck.cn";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -612,14 +612,7 @@ async function startAccountDevice(ctx, state, key) {
   if (!state.account_devices || typeof state.account_devices !== "object") state.account_devices = {};
   state.account_devices[key] = d;
   await saveState(ctx, state);
-  const label = accountLabel(state, key);
-  await writeBackConfig(ctx, {
-    pairing_code: d.user_code,
-    pairing_url: d.verification_url,
-    pairing_state: `待激活（${label}）：打开网址输入配对码`,
-    pairing_action: false,
-    user_accounts: accountsSummary(state),
-  });
+  await syncPairingFields(ctx, state);
   return await announceAccountDevice(ctx, state, key);
 }
 
@@ -660,10 +653,7 @@ async function pollAccountDevice(ctx, state, key) {
   if (Date.parse(d.expires_at) < Date.now()) {
     delete state.account_devices[key];
     await saveState(ctx, state);
-    await writeBackConfig(ctx, {
-      pairing_state: `${label} 的配对码已过期：重新勾选「获取配对码」再拿一枚`,
-      user_accounts: accountsSummary(state),
-    });
+    await syncPairingFields(ctx, state, `${label} 的配对码已过期：重新勾选「① 获取配对码」再拿一枚`);
     return { ok: false, expired: true, account: key };
   }
   const res = await duckFetch(`${authBase(ctx.config)}/oauth/device/token`, {
@@ -686,13 +676,7 @@ async function pollAccountDevice(ctx, state, key) {
     if (du) acct.ducklog_user = du;
     await saveState(ctx, state);
     logStatus("account.device.authorized", { account: key, user: label, ducklog_user: du, expires_at: acct.expires_at });
-    await writeBackConfig(ctx, {
-      pairing_code: "",
-      pairing_url: "",
-      pairing_state: `已授权（${label}）到期 ${acct.expires_at || "未知"}`,
-      pairing_action: false,
-      user_accounts: accountsSummary(state),
-    });
+    await syncPairingFields(ctx, state, `${label} 已授权，令牌到期 ${acct.expires_at || "未知"}`);
     await notifyOnce(
       ctx,
       state,
@@ -710,10 +694,7 @@ async function pollAccountDevice(ctx, state, key) {
   if (res.status === 404 || res.status === 409 || res.status === 410 || res.status === 418) {
     delete state.account_devices[key];
     await saveState(ctx, state);
-    await writeBackConfig(ctx, {
-      pairing_state: `${label} 授权未完成（${reason}）：重新勾选「获取配对码」再拿一枚`,
-      user_accounts: accountsSummary(state),
-    });
+    await syncPairingFields(ctx, state, `${label} 授权未完成（${reason}）：重新勾选「① 获取配对码」再拿一枚`);
     await notifyOnce(
       ctx,
       state,
@@ -1184,6 +1165,58 @@ function accountsSummary(state) {
     .join("；");
 }
 
+function minutesLeft(iso) {
+  const ms = Date.parse(iso || 0) - Date.now();
+  return Math.max(1, Math.round(ms / 60000));
+}
+
+// 配置页「配对码」字段：默认账号与每个待激活用户各一行（多人时不用翻通知也能看到各自的码）
+function pairingCodeText(state) {
+  const lines = [];
+  if (state.device?.user_code) {
+    lines.push(`默认账号：${state.device.user_code}（约 ${minutesLeft(state.device.expires_at)} 分钟内有效）`);
+  }
+  const devs = state.account_devices && typeof state.account_devices === "object" ? state.account_devices : {};
+  for (const [key, d] of Object.entries(devs)) {
+    if (d?.user_code) lines.push(`${accountLabel(state, key)}：${d.user_code}（约 ${minutesLeft(d.expires_at)} 分钟内有效）`);
+  }
+  return lines.join("\n");
+}
+
+function pairingUrlText(state) {
+  if (state.device?.verification_url) return state.device.verification_url;
+  const devs = state.account_devices && typeof state.account_devices === "object" ? state.account_devices : {};
+  for (const d of Object.values(devs)) if (d?.verification_url) return d.verification_url;
+  return "";
+}
+
+function pairingStateText(state, note) {
+  const parts = [];
+  const pending = [];
+  if (state.device?.user_code) pending.push(`默认账号 ${state.device.user_code}`);
+  const devs = state.account_devices && typeof state.account_devices === "object" ? state.account_devices : {};
+  for (const [key, d] of Object.entries(devs)) if (d?.user_code) pending.push(`${accountLabel(state, key)} ${d.user_code}`);
+  if (pending.length) parts.push(`待激活 ${pending.length} 个：${pending.join("、")}`);
+  const bound = [];
+  if (state.access_token) bound.push("默认账号");
+  for (const a of accountsBrief(state)) if (a.bound && !a.needs_reauth) bound.push(a.ducklog_user || a.username || a.key);
+  if (bound.length) parts.push(`已授权：${bound.join("、")}`);
+  if (note) parts.push(note);
+  if (!parts.length) parts.push("尚未授权：勾选「① 获取配对码」取码");
+  return parts.join("；");
+}
+
+// 把配对码 / 激活网址 / 授权状态 / 已绑定用户整体写回配置页
+async function syncPairingFields(ctx, state, note) {
+  return await writeBackConfig(ctx, {
+    pairing_code: pairingCodeText(state),
+    pairing_url: pairingUrlText(state),
+    pairing_state: pairingStateText(state, note),
+    pairing_action: false,
+    user_accounts: accountsSummary(state),
+  });
+}
+
 function accountsBrief(state) {
   const accounts = state.accounts && typeof state.accounts === "object" ? state.accounts : {};
   return Object.entries(accounts).map(([key, a]) => ({
@@ -1479,12 +1512,7 @@ async function startDeviceFlow(ctx, state) {
   };
   await saveState(ctx, state);
   // 配对码直接写回配置页，用户不用再翻日志或通知
-  await writeBackConfig(ctx, {
-    pairing_code: state.device.user_code,
-    pairing_url: state.device.verification_url,
-    pairing_state: "待激活：打开网址输入配对码",
-    pairing_action: false,
-  });
+  await syncPairingFields(ctx, state);
   return await announceDevice(ctx, state);
 }
 
@@ -1522,11 +1550,7 @@ async function pollDeviceFlow(ctx, state) {
   if (Date.parse(device.expires_at) < Date.now()) {
     state.device = undefined;
     await saveState(ctx, state);
-    await writeBackConfig(ctx, {
-      pairing_code: "",
-      pairing_state: "配对码已过期：重新勾选「获取配对码」即可拿新码",
-      pairing_action: false,
-    });
+    await syncPairingFields(ctx, state, "默认账号的配对码已过期：重新勾选「① 获取配对码」即可拿新码");
     return { ok: false, expired: true };
   }
   const res = await duckFetch(`${authBase(ctx.config)}/oauth/device/token`, {
@@ -1540,12 +1564,7 @@ async function pollDeviceFlow(ctx, state) {
     state.token_error = undefined;
     state.token_invalid_at = undefined;
     await saveState(ctx, state);
-    await writeBackConfig(ctx, {
-      pairing_code: "",
-      pairing_url: "",
-      pairing_state: `已授权，令牌到期 ${state.expires_at || "未知"}`,
-      pairing_action: false,
-    });
+    await syncPairingFields(ctx, state, `默认账号已授权，令牌到期 ${state.expires_at || "未知"}`);
     logStatus("device.authorized", {
       expires_at: state.expires_at || null,
       has_refresh: Boolean(state.refresh_token),
@@ -1579,11 +1598,7 @@ async function pollDeviceFlow(ctx, state) {
     await saveState(ctx, state);
     const reason =
       res.status === 418 ? "用户在授权页拒绝了请求" : res.status === 410 ? "授权码已过期" : "设备码已失效";
-    await writeBackConfig(ctx, {
-      pairing_code: "",
-      pairing_state: `${reason}：重新勾选「获取配对码」可再申请`,
-      pairing_action: false,
-    });
+    await syncPairingFields(ctx, state, `${reason}：重新勾选「① 获取配对码」可再申请`);
     await notifyOnce(
       ctx,
       state,
