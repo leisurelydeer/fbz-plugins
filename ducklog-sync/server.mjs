@@ -4,7 +4,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 
 const PLUGIN_ID = "duck.sync.ducklog";
-const VERSION = "1.2.10";
+const VERSION = "1.2.11";
 const DEFAULT_API_DOMAIN = "https://ducklog-api.feifeiduck.cn";
 const DEFAULT_AUTH_DOMAIN = "https://ducklog.feifeiduck.cn";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -37,6 +37,9 @@ const STOP_DEDUPE_MS = 15 * 1000;
 // 结束播放时 stopped（→ /scrobble/stop）与 user.item.played 只差几十毫秒：
 // 写 /sync/history 前先等同一集的 stop 落定，避免对方已经记过还再写一条。
 const STOP_SETTLE_MS = 1500;
+// 设备码授权防刷：异常轮询后的换码退避，以及同一条通知的最短重复间隔
+const DEVICE_RENEW_BACKOFF_MS = 5 * 60 * 1000;
+const NOTIFY_DEDUPE_MS = 60 * 60 * 1000;
 
 // ---------- 小工具 ----------
 const trimSlash = (v) => String(v || "").replace(/\/+$/, "");
@@ -178,6 +181,24 @@ async function notify(ctx, title, message, level = "info") {
     error: lastError.slice(0, 160),
   });
   return false;
+}
+
+// 同一条通知的最小间隔去重：诊断包里 0.2.57 实例每分钟推一条配对码通知，
+// 这里按 key 记在 KV state 里，窗口内重复的直接跳过。
+async function notifyOnce(ctx, state, key, ttlMs, title, message, level = "info") {
+  const seen = state.notify_seen && typeof state.notify_seen === "object" ? { ...state.notify_seen } : {};
+  const last = Number(seen[key] || 0);
+  if (last && Date.now() - last < ttlMs) {
+    logStatus("notify.skipped", { reason: "dedupe", key });
+    return false;
+  }
+  const ok = await notify(ctx, title, message, level);
+  if (ok) {
+    seen[key] = Date.now();
+    state.notify_seen = seen;
+    await saveState(ctx, state);
+  }
+  return ok;
 }
 
 // 异步派发信封不携带 config，需要主动向宿主拉取已解密物化的配置
@@ -384,8 +405,11 @@ async function performRefresh(ctx, state) {
     state.token_invalid_at = new Date().toISOString();
     await saveState(ctx, state);
     logStatus("token.refresh.failed", { status: res.status, cleared: true });
-    await notify(
+    await notifyOnce(
       ctx,
+      state,
+      "refresh_failed",
+      NOTIFY_DEDUPE_MS,
       "Ducklog 需要重新授权",
       `刷新令牌已失效（HTTP ${res.status}），下一轮计划任务会自动申请新配对码并推送到这里。`,
       "warning",
@@ -1008,25 +1032,34 @@ async function startDeviceFlow(ctx, state) {
     pairing_state: "待激活：打开网址输入配对码",
     pairing_action: false,
   });
-  // 同时打到 stdout：即使宿主通知渠道未配置，也能在进程日志里看到配对码
+  return await announceDevice(ctx, state);
+}
+
+// 把当前生效的配对码打到 stdout 并推送一次通知（同一个码只推一次，避免刷屏）
+async function announceDevice(ctx, state) {
+  const d = state.device;
+  if (!d?.user_code) return { skipped: "no_device_code" };
   console.log(
-    `[ducklog-sync] 设备码授权：打开 ${state.device.verification_url} 输入 ${state.device.user_code} ` +
-      `（${Math.max(1, Math.round((Date.parse(state.device.expires_at) - Date.now()) / 60000))} 分钟内有效）`,
+    `[ducklog-sync] 设备码授权：打开 ${d.verification_url} 输入 ${d.user_code} ` +
+      `（${Math.max(1, Math.round((Date.parse(d.expires_at) - Date.now()) / 60000))} 分钟内有效）`,
   );
   // 标题里直接带配对码：部分通知目标（例如自定义 Telegram 模板）不含 {{message}} 占位符，
   // 正文会被模板丢弃，只有标题一定能显示出来。
-  await notify(
+  await notifyOnce(
     ctx,
-    `Ducklog 授权码 ${state.device.user_code}`,
-    `打开 ${state.device.verification_url} 输入授权码 ${state.device.user_code}（约 10 分钟内有效）。`,
+    state,
+    `device_code:${d.user_code}`,
+    NOTIFY_DEDUPE_MS,
+    `Ducklog 授权码 ${d.user_code}`,
+    `打开 ${d.verification_url} 输入授权码 ${d.user_code}（约 10 分钟内有效）。`,
     "info",
   );
   return {
     ok: true,
-    userCode: state.device.user_code,
-    verificationUrl: state.device.verification_url,
-    expiresAt: state.device.expires_at,
-    hint: `打开 ${state.device.verification_url} 输入 ${state.device.user_code} 完成授权`,
+    userCode: d.user_code,
+    verificationUrl: d.verification_url,
+    expiresAt: d.expires_at,
+    hint: `打开 ${d.verification_url} 输入 ${d.user_code} 完成授权`,
   };
 }
 
@@ -1065,7 +1098,15 @@ async function pollDeviceFlow(ctx, state) {
       has_refresh: Boolean(state.refresh_token),
       scope: state.scope || null,
     });
-    await notify(ctx, "Ducklog 授权成功", "设备已完成绑定，播放进度与观看历史将自动同步。", "success");
+    await notifyOnce(
+      ctx,
+      state,
+      "device_authorized",
+      NOTIFY_DEDUPE_MS,
+      "Ducklog 授权成功",
+      "设备已完成绑定，播放进度与观看历史将自动同步。",
+      "success",
+    );
     return { ok: true, authorized: true };
   }
   if (res.status === 400) {
@@ -1090,7 +1131,15 @@ async function pollDeviceFlow(ctx, state) {
       pairing_state: `${reason}：重新勾选「获取配对码」可再申请`,
       pairing_action: false,
     });
-    await notify(ctx, "Ducklog 授权未完成", `${reason}，稍后将自动重新申请。`, "warning");
+    await notifyOnce(
+      ctx,
+      state,
+      `device_failed:${reason}`,
+      NOTIFY_DEDUPE_MS,
+      "Ducklog 授权未完成",
+      `${reason}，稍后将自动重新申请。`,
+      "warning",
+    );
     return { ok: false, status: res.status, reason };
   }
   logWarn("轮询设备码异常", res.status, shortText(res.text));
@@ -1120,16 +1169,38 @@ async function doTick(ctx) {
     });
   }
 
-  // 配置页勾选「获取配对码」后，当轮立刻申请；已授权也允许（换账号 / 提前取码）
-  if (ctx.config.pairing_action === true) {
-    const hadToken = Boolean(state.access_token);
-    summary.device = await startDeviceFlow(ctx, state);
-    if (hadToken) {
-      summary.token = "present";
-      summary.expires_at = state.expires_at || null;
-      summary.note = "已有令牌继续生效，完成新配对后切换";
+  // 配置页勾选「获取配对码」后，当轮立刻申请；已授权也允许（换账号 / 提前取码）。
+  // 写回失败（管理员令牌 401 等）时配置会永远停在 true，旧逻辑于是每一分钟的定时任务
+  // 都重新申请设备码并推一条通知（诊断包里 49 个 tick → 49 条通知的根因）。
+  // 改为本地 ack：一次勾选只处理一次，配置被重置为 false 后才允许下次取码。
+  const pairingWanted = ctx.config.pairing_action === true;
+  if (!pairingWanted && state.pairing_action_ack === true) {
+    state.pairing_action_ack = false;
+    state.pairing_stuck_logged = false;
+    await saveState(ctx, state);
+    logStatus("pairing.ack.reset", { reason: "config_cleared" });
+  }
+  if (pairingWanted) {
+    if (state.pairing_action_ack === true) {
+      if (state.pairing_stuck_logged !== true) {
+        state.pairing_stuck_logged = true;
+        await saveState(ctx, state);
+        logStatus("pairing.action.ignored", { reason: "already_handled_config_stuck_true" });
+      }
+    } else {
+      const hadToken = Boolean(state.access_token);
+      const pendingValid = state.device?.device_code && Date.parse(state.device.expires_at || 0) > Date.now();
+      // 已有仍有效的配对码就复用它，不重复申请新码
+      summary.device = pendingValid ? await announceDevice(ctx, state) : await startDeviceFlow(ctx, state);
+      state.pairing_action_ack = true;
+      await saveState(ctx, state);
+      if (hadToken) {
+        summary.token = "present";
+        summary.expires_at = state.expires_at || null;
+        summary.note = "已有令牌继续生效，完成新配对后切换";
+      }
+      return summary;
     }
-    return summary;
   }
 
   // 已挂起的配对码：每轮轮询一次。有令牌时也必须轮，否则换号那条路永远生效不了
@@ -1145,10 +1216,22 @@ async function doTick(ctx) {
       ctx.config.auto_device_login !== false
     ) {
       // 只有「还没授权」时才自动补发新码；已授权时挂起码过期就让它清掉，不刷通知
-      logStatus("device.renew", {
-        previous: polled?.expired ? "expired" : polled?.reason || polled?.status || "failed",
-      });
-      summary.device = await startDeviceFlow(ctx, state);
+      const expired = polled?.expired === true;
+      const backoffUntil = state.device_renew_after ? Date.parse(state.device_renew_after) : 0;
+      const inBackoff = backoffUntil && Date.now() < backoffUntil;
+      if (!expired) {
+        // 异常状态码（不在 400/404/409/410/418 内）：不立刻换码，设 5 分钟退避，期内只轮询同一个码
+        if (!inBackoff) {
+          state.device_renew_after = new Date(Date.now() + DEVICE_RENEW_BACKOFF_MS).toISOString();
+          await saveState(ctx, state);
+        }
+        summary.device = { ...polled, renew_deferred_until: state.device_renew_after };
+      } else {
+        state.device_renew_after = new Date(Date.now() + DEVICE_RENEW_BACKOFF_MS).toISOString();
+        await saveState(ctx, state);
+        logStatus("device.renew", { previous: "expired" });
+        summary.device = await startDeviceFlow(ctx, state);
+      }
     }
   }
 
@@ -1227,10 +1310,13 @@ async function verifyToken(ctx, state) {
     state.token_invalid_at = new Date().toISOString();
     state.token_error = shortText(res.text);
     await saveState(ctx, state);
-    await notify(
+    await notifyOnce(
       ctx,
+      state,
+      "token_invalid",
+      NOTIFY_DEDUPE_MS,
       "Ducklog 令牌失效",
-      `访问令牌被拒绝（HTTP ${res.status}），已清空并将在下一轮发起设备码授权。`, 
+      `访问令牌被拒绝（HTTP ${res.status}），已清空并将在下一轮发起设备码授权。`,
       "warning",
     );
     return { ok: false, status: res.status, cleared: true, error: shortText(res.text) };

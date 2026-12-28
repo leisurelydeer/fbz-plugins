@@ -243,6 +243,156 @@ async function localChecks() {
   check("日志记录了事件名", logs.includes("playback.started") || logs.includes("scheduler.tick"), logs.slice(0, 400));
 }
 
+// ---------- 宿主模拟：验证配对码循环与通知去重（1.2.11 修复通知刷屏） ----------
+async function hostChecks() {
+  const http = await import("node:http");
+  const kv = {};
+  const notes = [];
+  let deviceCounter = 0;
+  let tokenMode = "pending"; // pending | error | gone | authorized
+  let shortExpiry = false;
+  const mock = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const send = (code, obj) => {
+        const b = Buffer.from(JSON.stringify(obj));
+        res.writeHead(code, { "Content-Type": "application/json", "Content-Length": b.length });
+        res.end(b);
+      };
+      if (url.pathname === "/api/plugin/kv/duck.state") {
+        if (req.method === "GET") {
+          return kv["duck.state"] ? send(200, { value: kv["duck.state"] }) : send(404, { error: "not_found" });
+        }
+        if (req.method === "PUT") {
+          const body = JSON.parse(raw || "{}");
+          kv["duck.state"] = body.value;
+          return send(200, { ok: true });
+        }
+      }
+      if (url.pathname === "/api/plugin/notifications") {
+        notes.push(JSON.parse(raw || "{}"));
+        return send(202, { ok: true });
+      }
+      if (url.pathname === "/api/plugin/config") return send(200, { values: {} });
+      if (url.pathname.startsWith("/api/admin/plugins/")) return send(401, { error: "AUTH_REQUIRED" });
+      if (url.pathname === "/oauth/device/code") {
+        deviceCounter += 1;
+        return send(200, {
+          device_code: `dc-${deviceCounter}`,
+          user_code: `UC${deviceCounter}`,
+          verification_url: "https://ducklog.example/activate",
+          interval: 5,
+          expires_in: shortExpiry ? 1 : 600,
+        });
+      }
+      if (url.pathname === "/oauth/device/token") {
+        if (tokenMode === "authorized") {
+          return send(200, {
+            access_token: "access-tok",
+            token_type: "bearer",
+            expires_in: 3600,
+            refresh_token: "refresh-tok",
+            scope: "public",
+          });
+        }
+        if (tokenMode === "error") return send(500, { error: "boom" });
+        if (tokenMode === "gone") return send(410, { error: "expired" });
+        return send(400, { error: "authorization_pending" });
+      }
+      if (url.pathname === "/users/me") return send(200, { username: "selftest" });
+      send(404, { error: "not_found" });
+    });
+  });
+  await new Promise((r) => mock.listen(0, "127.0.0.1", r));
+  const mockBase = `http://127.0.0.1:${mock.address().port}`;
+  const cfg = {
+    client_id: "selftest-client",
+    auto_device_login: true,
+    pairing_action: true,
+    fbz_base_url: mockBase,
+    auth_domain: mockBase,
+    api_domain: mockBase,
+    fbz_admin_token: "bad-admin-token",
+    progress_throttle_minutes: 0,
+  };
+  const hostTick = async () => {
+    const res = await fetch(`${BASE}/hook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-FBZ-Plugin-Secret": SECRET,
+        "X-FBZ-Plugin-Token": "host-token",
+      },
+      body: JSON.stringify({
+        invocation: "async",
+        pluginId: "duck.sync.ducklog",
+        hookEvent: "scheduler.tick",
+        handler: "sync.tick",
+        config: cfg,
+        request: {},
+      }),
+    });
+    return await res.json();
+  };
+
+  await hostTick();
+  check("配对码首次只推一条通知", notes.length === 1 && /UC1/.test(notes[0]?.title || ""), notes);
+  check("写回 401 时本地也会记下 pairing ack", kv["duck.state"]?.pairing_action_ack === true, kv["duck.state"]?.pairing_action_ack);
+  await hostTick();
+  await hostTick();
+  check("pairing_action 卡在 true 时不重复换码", kv["duck.state"]?.device?.device_code === "dc-1", kv["duck.state"]?.device?.device_code);
+  check("pairing_action 卡住时通知不刷屏（3 个 tick 仍 1 条）", notes.length === 1, notes.length);
+
+  tokenMode = "error";
+  await hostTick();
+  await hostTick();
+  check("轮询异常进入退避且不换码", Boolean(kv["duck.state"]?.device_renew_after) && kv["duck.state"]?.device?.device_code === "dc-1", kv["duck.state"]?.device_renew_after);
+  check("异常轮询不重复通知", notes.length === 1, notes.length);
+
+  cfg.pairing_action = false;
+  tokenMode = "pending";
+  await hostTick();
+  check("配置恢复 false 后清除本地 ack", kv["duck.state"]?.pairing_action_ack === false, kv["duck.state"]?.pairing_action_ack);
+  cfg.pairing_action = true;
+  await hostTick();
+  check("再次勾选复用仍有效的配对码（不换码）", kv["duck.state"]?.device?.device_code === "dc-1", kv["duck.state"]?.device?.device_code);
+  check("同一配对码不重复推送通知", notes.length === 1, notes.length);
+
+  // 410（服务端判定授权码失效）→ 清掉并推一条「授权未完成」，不进入每分钟换码循环
+  tokenMode = "gone";
+  await hostTick();
+  check("服务端 410 清掉当前配对码", !kv["duck.state"]?.device, kv["duck.state"]?.device);
+  check("410 只推一条未完成通知", notes.length === 2 && /授权未完成/.test(notes[1]?.title || ""), notes.map((n) => n.title));
+
+  // 下一个 tick 自动补发新码（用 1 秒有效期验收到期换码路径）
+  tokenMode = "pending";
+  shortExpiry = true;
+  await hostTick();
+  check("失效后自动补发新码", kv["duck.state"]?.device?.device_code === "dc-2", kv["duck.state"]?.device?.device_code);
+  check("新配对码只推一条通知", notes.length === 3, notes.length);
+  await sleep(1200);
+  shortExpiry = false;
+  await hostTick();
+  check("配对码到期后自动换新码", kv["duck.state"]?.device?.device_code === "dc-3", kv["duck.state"]?.device?.device_code);
+  check("到期换码只推一条通知", notes.length === 4, notes.length);
+
+  tokenMode = "authorized";
+  await hostTick();
+  await hostTick();
+  check("授权成功写入令牌", kv["duck.state"]?.access_token === "access-tok" && !kv["duck.state"]?.device, kv["duck.state"]?.access_token);
+  check(
+    "授权成功通知只出现一次",
+    notes.filter((n) => /授权成功/.test(n.title || "")).length === 1,
+    notes.map((n) => n.title),
+  );
+
+  mock.closeAllConnections?.();
+  mock.close();
+}
+
 async function liveChecks() {
   const clientId = process.env.DUCKLOG_CLIENT_ID;
   const token = process.env.DUCKLOG_ACCESS_TOKEN;
@@ -268,6 +418,7 @@ async function liveChecks() {
 try {
   console.log(`插件自检 @ ${PLUGIN_DIR}\n`);
   await localChecks();
+  await hostChecks();
   await liveChecks();
 } catch (err) {
   console.log(`FAIL  自检异常：${err.message}`);
