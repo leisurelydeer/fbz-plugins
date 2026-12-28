@@ -4,7 +4,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 
 const PLUGIN_ID = "duck.sync.ducklog";
-const VERSION = "1.2.7";
+const VERSION = "1.2.9";
 const DEFAULT_API_DOMAIN = "https://ducklog-api.feifeiduck.cn";
 const DEFAULT_AUTH_DOMAIN = "https://ducklog.feifeiduck.cn";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -68,11 +68,23 @@ const authBase = (cfg) => trimSlash(cfg.auth_domain || DEFAULT_AUTH_DOMAIN);
 
 // 宿主地址：优先配置，其次派发请求头，最后环境变量
 const HOST_ENV_KEYS = ["FBZ_BASE_URL", "FBZ_HOST_BASE", "FBZ_HOST_URL", "FBZ_API_BASE_URL", "FBZ_PUBLIC_URL"];
+// 受托管模式（manifest.exec）下宿主用 FBZ_API_HOST=0.0.0.0 拼的 base 不能直接当目标地址拨号：
+// 0.0.0.0 / :: 是监听地址，转成 127.0.0.1 再访问（FBZ 在本机同一容器里）
+function normalizeHostBase(raw) {
+  try {
+    const u = new URL(String(raw));
+    if (u.hostname === "0.0.0.0" || u.hostname === "[::]" || u.hostname === "::") u.hostname = "127.0.0.1";
+    return u.toString().replace(/\/+$/, "");
+  } catch {
+    return String(raw);
+  }
+}
+
 function resolveHostBase(cfg, headers) {
   const fromCfg = trimSlash(cfg.fbz_base_url || "");
   if (fromCfg) return fromCfg;
-  const hdr = firstOf(headers?.["x-fbz-host-base"], headers?.["x-fbz-base-url"]);
-  if (hdr && /^https?:\/\//i.test(String(hdr))) return trimSlash(hdr);
+  const hdr = firstOf(headers?.["x-fbz-host-base-url"], headers?.["x-fbz-host-base"], headers?.["x-fbz-base-url"]);
+  if (hdr && /^https?:\/\//i.test(String(hdr))) return trimSlash(normalizeHostBase(hdr));
   for (const key of HOST_ENV_KEYS) {
     const v = process.env[key];
     if (v && /^https?:\/\//i.test(v)) return trimSlash(v);

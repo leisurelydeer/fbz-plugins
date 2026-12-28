@@ -1,10 +1,14 @@
 {
   "id": "duck.sync.ducklog",
   "name": "Ducklog 观影同步",
-  "version": "1.2.7",
+  "version": "1.2.9",
   "apiVersion": "1",
   "runtime": "http",
   "entrypoint": "http://host.docker.internal:19190/hook",
+  "exec": {
+    "kind": "node",
+    "script": "server.mjs"
+  },
   "description": "把 FBZ 的播放开始/暂停/进度/结束与「标记已看」同步到 Ducklog（Trakt API v2 兼容）。真实播放事件只带条目 ID 时自动向上解析剧集层级与 TMDB，令牌设备码授权一次后自动续期，无需手工维护。",
   "permissions": [
     {
