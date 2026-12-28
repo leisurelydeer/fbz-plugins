@@ -409,6 +409,7 @@ async function multiUserChecks() {
     user_accounts: "",
   };
   let authorized = false;
+  let deviceExpiresIn = 600;
   const mock = http.createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
@@ -453,7 +454,7 @@ async function multiUserChecks() {
           user_code: d.user_code,
           verification_url: "https://ducklog.example/activate",
           interval: 5,
-          expires_in: 600,
+          expires_in: deviceExpiresIn,
         });
       }
       if (url.pathname === "/oauth/device/token") {
@@ -674,6 +675,38 @@ async function multiUserChecks() {
   check("自动取码：授权成功后建好账号令牌", Boolean(kv["duck.state"]?.accounts?.[`id:${uuidG}`]?.access_token), kv["duck.state"]?.accounts?.[`id:${uuidG}`]);
   await tick();
   check("自动取码：绑定后清出队列", !kv["duck.state"]?.auto_pair_queue?.[`id:${uuidG}`], kv["duck.state"]?.auto_pair_queue);
+
+  // 超时未输入配对码：该用户的待配对信息自动清空
+  authorized = false;
+  cfg.auto_pair_new_users = false;
+  cfg.pairing_action = false;
+  cfg.pairing_user = "";
+  await tick();
+  deviceExpiresIn = 1;
+  cfg.pairing_user = "henry";
+  cfg.pairing_action = true;
+  await tick();
+  check(
+    "超时场景：先为 henry 生成配对码并建账号占位",
+    Boolean(kv["duck.state"]?.account_devices?.["name:henry"]?.user_code) && Boolean(kv["duck.state"]?.accounts?.["name:henry"]),
+    { devs: Object.keys(kv["duck.state"]?.account_devices || {}), accounts: Object.keys(kv["duck.state"]?.accounts || {}) },
+  );
+  await sleep(1300);
+  deviceExpiresIn = 600;
+  const beforeHenry = notes.length;
+  await tick();
+  check(
+    "超时未输入：清空该用户待配对信息（设备码与未绑定账号占位都删掉）",
+    !kv["duck.state"]?.account_devices?.["name:henry"] &&
+      !kv["duck.state"]?.accounts?.["name:henry"] &&
+      notes.length === beforeHenry,
+    { devs: Object.keys(kv["duck.state"]?.account_devices || {}), accounts: Object.keys(kv["duck.state"]?.accounts || {}) },
+  );
+  check(
+    "超时清空后配置页配对码不再列出该用户",
+    !/henry/.test(adminValues.pairing_code || "") && /henry/.test(adminValues.pairing_state || ""),
+    { code: adminValues.pairing_code, state: adminValues.pairing_state },
+  );
 
   mock.closeAllConnections?.();
   mock.close();

@@ -1,7 +1,7 @@
 {
   "id": "duck.sync.ducklog",
   "name": "Ducklog 观影同步",
-  "version": "1.2.14",
+  "version": "1.2.16",
   "apiVersion": "1",
   "runtime": "http",
   "entrypoint": "http://host.docker.internal:19190/hook",
@@ -94,7 +94,7 @@
       "type": "string",
       "required": true,
       "group": "1. 连接",
-      "helpText": "Ducklog 后台 → 设置 → Developer Apps 新建应用：类型选 Public client，勾选启用 Device code flow，回调地址留空，创建后复制 Client ID 填到这里。"
+      "helpText": "Ducklog 后台 → 设置 → Developer Apps 新建一个应用：类型 Public client，勾「Device code flow」，回调留空 → 复制 Client ID。只建一个，所有用户共用这个 ID。"
     },
     {
       "key": "client_secret",
@@ -122,23 +122,23 @@
     },
     {
       "key": "auto_device_login",
-      "label": "用设备码自动授权（推荐）",
+      "label": "自动授权（设备码模式）",
       "type": "boolean",
       "required": false,
       "group": "2. 账号与配对",
-      "helpText": "勾选＝不用手填令牌：插件自动走设备码并在到期前续期。只有你想手填现成令牌时才取消。多用户各自绑定，不受这个开关影响。"
+      "helpText": "开启后无需手工填写令牌，插件自动通过设备码获取并续期；仅在已有现成访问令牌需要接管时关闭。"
     },
     {
       "key": "pairing_user",
-      "label": "① 给谁取码（可多个，留空=默认账号）",
+      "label": "配对目标用户（可填多个，留空为默认账号）",
       "type": "string",
       "required": false,
       "group": "2. 账号与配对",
-      "helpText": "填 FBZ 用户名或用户 ID，多个用逗号/空格分隔，如 alice, bob。留空＝下面「② 获取配对码」只给默认账号出码。"
+      "helpText": "填写 FBZ 用户名或用户 ID，多个用逗号或空格分隔，如 alice, bob。留空表示仅配对默认账号。"
     },
     {
       "key": "pairing_action",
-      "label": "② 获取配对码",
+      "label": "① 获取配对码",
       "type": "boolean",
       "required": false,
       "group": "2. 账号与配对",
@@ -146,11 +146,11 @@
         "field": "auto_device_login",
         "equals": true
       },
-      "helpText": "勾选保存，约 1 分钟出码：名单里每人一枚（已绑定的跳过），写进下面「③ 配对码」并各推一条带用户名的通知。同一名单只出一次码；重发先取消保存再勾。"
+      "helpText": "勾选并保存后约 1 分钟，为上面的用户各生成一个 8 位配对码，写入「② 配对码」并逐人推送一条带用户名的通知；已绑定的用户自动跳过。需重新发码时先取消勾选保存，再重新勾选。"
     },
     {
       "key": "pairing_code",
-      "label": "③ 配对码（每人一行）",
+      "label": "② 配对码（每用户一行）",
       "type": "string",
       "required": false,
       "group": "2. 账号与配对",
@@ -158,11 +158,11 @@
         "field": "auto_device_login",
         "equals": true
       },
-      "helpText": "插件自动写入：每个待激活的人一行「名字：码（剩余分钟）」。每人用自己 Ducklog 账号打开「④ 激活网址」输入自己那行码。"
+      "helpText": "插件自动写入：每行「用户名：8 位码（剩余有效时间）」。用户使用各自的 Ducklog 账号在「③ 激活网址」输入本人对应的码；超过有效期未输入会自动清空该用户的待配对信息。"
     },
     {
       "key": "pairing_url",
-      "label": "④ 激活网址（所有人共用）",
+      "label": "③ 激活网址（所有用户共用）",
       "type": "string",
       "required": false,
       "group": "2. 账号与配对",
@@ -170,11 +170,11 @@
         "field": "auto_device_login",
         "equals": true
       },
-      "helpText": "Ducklog 激活页，所有人都是这一个网址，各自输入自己的码；下方二维码同址。"
+      "helpText": "Ducklog 授权页地址，所有用户相同；手机可扫描页面下方二维码打开。"
     },
     {
       "key": "pairing_state",
-      "label": "⑤ 授权状态",
+      "label": "④ 配对状态",
       "type": "string",
       "required": false,
       "group": "2. 账号与配对",
@@ -182,63 +182,47 @@
         "field": "auto_device_login",
         "equals": true
       },
-      "helpText": "插件自动写入：待激活 / 已授权名单与错误提示，只读展示。"
-    },
-    {
-      "key": "access_token",
-      "label": "默认账号访问令牌（可选，手动）",
-      "type": "secret",
-      "required": false,
-      "group": "2. 账号与配对",
-      "helpText": "一般留空交给设备码授权；只有已有令牌想直接接管时才填。填过并被 Ducklog 拒绝的旧值不会反复覆盖。"
-    },
-    {
-      "key": "refresh_token",
-      "label": "默认账号刷新令牌（可选，手动）",
-      "type": "secret",
-      "required": false,
-      "group": "2. 账号与配对",
-      "helpText": "访问令牌 24 小时过期；填了刷新令牌才能自动续期（90 天有效）。设备码授权成功后插件会自动保存刷新令牌到私有 KV。"
+      "helpText": "插件自动写入：待输入、已完成、已过期等状态，只读。"
     },
     {
       "key": "user_accounts",
-      "label": "已绑定的用户（自动）",
+      "label": "已绑定用户",
       "type": "string",
       "required": false,
       "group": "3. 多用户",
-      "helpText": "插件自动写入：单独绑定过 Ducklog 的用户与各令牌到期时间。只读展示，改它没用。"
+      "helpText": "插件自动写入：已单独绑定的 FBZ 用户及其 Ducklog 令牌到期时间。只读。"
     },
     {
       "key": "auto_pair_new_users",
-      "label": "陌生用户首次播放自动出码",
+      "label": "未配对用户首次播放时自动发码",
       "type": "boolean",
       "required": false,
       "group": "3. 多用户",
-      "helpText": "勾选：未配对用户第一次播放/标记已看时自动给他出码并推带用户名通知（同一个人 30 分钟最多一次）。不想维护名单就开这个。"
+      "helpText": "未配对用户首次播放或标记已看时，自动为其生成配对码并推送带用户名的通知；同一用户 30 分钟内最多一次。"
     },
     {
       "key": "unmapped_use_default",
-      "label": "名单外的用户仍记到默认账号",
+      "label": "未配对用户同步到默认账号",
       "type": "boolean",
       "required": false,
       "group": "3. 多用户",
-      "helpText": "勾选（默认）：没单独绑定的人继续同步到默认账号；不勾：只同步已绑定的用户，其他人跳过（日志 account.skip）。"
+      "helpText": "开启：没有单独绑定的用户仍同步到默认账号；关闭：仅同步已绑定用户，其余跳过（日志 account.skip）。"
     },
     {
       "key": "pairing_client_id",
-      "label": "每人专用 Client ID（可选）",
+      "label": "专用 Client ID（可选）",
       "type": "string",
       "required": false,
       "group": "3. 多用户",
-      "helpText": "只有给某人单独建了 Ducklog 应用才填；留空沿用「1. 连接」的 Client ID。一次多人取码时用于这一批人。"
+      "helpText": "仅当为该用户单独创建 Ducklog 应用时填写；留空沿用「1. 连接」中的 Client ID。"
     },
     {
       "key": "pairing_client_secret",
-      "label": "每人专用 Client Secret（可选）",
+      "label": "专用 Client Secret（可选）",
       "type": "secret",
       "required": false,
       "group": "3. 多用户",
-      "helpText": "该用户的应用是 Confidential 客户端时才需要；留空沿用全局 Client Secret。"
+      "helpText": "仅当该应用为 Confidential 客户端时填写；留空沿用全局 Client Secret。"
     },
     {
       "key": "scrobble_enabled",
@@ -295,6 +279,22 @@
       "required": false,
       "group": "5. 高级",
       "helpText": "在 FBZ「API 令牌」页新建 admin 作用域令牌后粘贴到这里。有它插件才能把配对码与激活网址自动写回上面几个字段；不填则只能看通知请求页与日志。"
+    },
+    {
+      "key": "access_token",
+      "label": "默认账号访问令牌（手工，一般留空）",
+      "type": "secret",
+      "required": false,
+      "group": "5. 高级",
+      "helpText": "留空即可，自动授权会拿到。只有已有现成令牌要接管时才填。"
+    },
+    {
+      "key": "refresh_token",
+      "label": "默认账号刷新令牌（手工，一般留空）",
+      "type": "secret",
+      "required": false,
+      "group": "5. 高级",
+      "helpText": "留空即可，自动授权会自动保存。填了才用手动续期（90 天有效）。"
     }
   ],
   "uiBlocks": [
@@ -304,7 +304,7 @@
       "title": "运行状态在哪看",
       "props": {
         "tone": "info",
-        "message": "怎么配对（都在「2. 账号与配对」一页里）：①「① 给谁取码」留空＝只绑默认账号；填 alice, bob（逗号分隔）＝给多人各绑各的。② 勾「② 获取配对码」保存。③ 约 1 分钟后「③ 配对码」每人一行「名字：码」，同时每人一条带名字的通知。④ 每人用自己 Ducklog 账号打开「④ 激活网址」输入自己那一行码。绑好的人会出现在「3. 多用户 → 已绑定的用户」。"
+        "message": "配对流程（均在「2. 账号与配对」）：①「配对目标用户」留空＝仅默认账号；填写 alice, bob＝多人分别绑定。②勾选「① 获取配对码」并保存。③约 1 分钟后「② 配对码」按用户逐行显示「用户名：码」，并各推送一条带用户名的通知。④各用户使用自己的 Ducklog 账号打开「③ 激活网址」输入本人对应的码。⑤「④ 配对状态」显示完成后即为绑定成功；超过有效期未输入会自动清空该用户的待配对信息。"
       }
     },
     {
@@ -358,15 +358,15 @@
           },
           {
             "step": "2. 填配置",
-            "detail": "「1. 连接」填 Client ID（API 域名、授权域名留默认即可）；「5. 高级」的 FBZ 地址留空即可（宿主自动派发）；其余按默认，保存即生效。"
+            "detail": "「1. 连接」填写 Client ID（所有用户共用一个）；其余保持默认即可；「5. 高级」的 FBZ 地址可留空（宿主自动派发）。保存即生效。"
           },
           {
             "step": "3. 配对",
-            "detail": "在「2. 账号与配对」：给默认账号就直接勾「② 获取配对码」；给多人先在第一格填 alice, bob 再勾。约 1 分钟「③ 配对码」里每个人一行「名字：码」，各人用自己 Ducklog 账号打开「④ 激活网址」输自己那一行。"
+            "detail": "「配对目标用户」留空为默认账号，或填 alice, bob（多人）→ 勾选「① 获取配对码」并保存 → 约 1 分钟「② 配对码」每用户一行 → 各用户用自己 Ducklog 账号在「③ 激活网址」输入本人对应的码。"
           },
           {
             "step": "4. 验证",
-            "detail": "「⑤ 授权状态」显示「已授权：…」即完成；之后在 FBZ 播放或点「标记已看」就会同步到各自 Ducklog 账号。"
+            "detail": "「④ 配对状态」显示完成后即绑定成功；之后播放或「标记已看」会写入各自的 Ducklog 账号。"
           }
         ]
       }
@@ -377,7 +377,7 @@
       "title": "授权页二维码",
       "props": {
         "content": "https://ducklog.feifeiduck.cn/activate",
-        "hint": "所有人扫的是同一个 Ducklog 激活页，进去后各自输入「③ 配对码」里自己那一行的码。",
+        "hint": "所有用户共用此激活页，进入后各自输入「② 配对码」中本人对应的码。",
         "title": "激活页二维码（多人共用）"
       }
     },

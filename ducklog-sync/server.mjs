@@ -4,7 +4,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 
 const PLUGIN_ID = "duck.sync.ducklog";
-const VERSION = "1.2.14";
+const VERSION = "1.2.16";
 const DEFAULT_API_DOMAIN = "https://ducklog-api.feifeiduck.cn";
 const DEFAULT_AUTH_DOMAIN = "https://ducklog.feifeiduck.cn";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -598,6 +598,8 @@ async function startAccountDevice(ctx, state, key) {
   });
   if (!res.ok || !res.json?.device_code) {
     logWarn("申请用户设备码失败", key, res.status, shortText(res.text));
+    if (acct && !acct.access_token) delete state.accounts[key];
+    await saveState(ctx, state);
     return { ok: false, account: key, status: res.status, error: shortText(res.text) };
   }
   const j = res.json;
@@ -651,10 +653,11 @@ async function pollAccountDevice(ctx, state, key) {
   const acctExisting = ensureAccount(state, key);
   const c = accountClient(ctx, acctExisting);
   if (Date.parse(d.expires_at) < Date.now()) {
-    delete state.account_devices[key];
+    // 超时未输入：清空该用户的待配对信息（设备码 + 未绑定的账号占位 + 自动配对排队）
+    dropPendingAccount(state, key);
     await saveState(ctx, state);
-    await syncPairingFields(ctx, state, `${label} 的配对码已过期：重新勾选「① 获取配对码」再拿一枚`);
-    return { ok: false, expired: true, account: key };
+    await syncPairingFields(ctx, state, `${label} 的配对码已过期，已清空待配对信息：重新勾选「① 获取配对码」可再发`);
+    return { ok: false, expired: true, account: key, cleared: true };
   }
   const res = await duckFetch(`${authBase(ctx.config)}/oauth/device/token`, {
     method: "POST",
@@ -692,9 +695,9 @@ async function pollAccountDevice(ctx, state, key) {
   const reasonMap = { 404: "设备码无效", 409: "设备码已使用", 410: "设备码已过期", 418: "用户拒绝了授权", 429: "请求过于频繁" };
   const reason = reasonMap[res.status] || "轮询设备码异常";
   if (res.status === 404 || res.status === 409 || res.status === 410 || res.status === 418) {
-    delete state.account_devices[key];
+    dropPendingAccount(state, key);
     await saveState(ctx, state);
-    await syncPairingFields(ctx, state, `${label} 授权未完成（${reason}）：重新勾选「① 获取配对码」再拿一枚`);
+    await syncPairingFields(ctx, state, `${label} 授权未完成（${reason}），已清空待配对信息：重新勾选「① 获取配对码」可再发`);
     await notifyOnce(
       ctx,
       state,
@@ -1144,6 +1147,18 @@ function ensureAccount(state, key) {
     accounts[key] = acct;
   }
   return acct;
+}
+
+// 待配对信息清空：设备码超时/失效后，把未拿到令牌的账号占位、待激活设备码、自动配对排队一并删除
+function dropPendingAccount(state, key) {
+  if (!key) return;
+  const acct = state.accounts && state.accounts[key];
+  if (acct && !acct.access_token) {
+    delete state.accounts[key];
+    logStatus("account.pending.cleared", { account: key });
+  }
+  if (state.account_devices) delete state.account_devices[key];
+  if (state.auto_pair_queue) delete state.auto_pair_queue[key];
 }
 
 function accountLabel(state, key) {
