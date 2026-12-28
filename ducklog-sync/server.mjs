@@ -4,7 +4,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 
 const PLUGIN_ID = "duck.sync.ducklog";
-const VERSION = "1.2.11";
+const VERSION = "1.2.12";
 const DEFAULT_API_DOMAIN = "https://ducklog-api.feifeiduck.cn";
 const DEFAULT_AUTH_DOMAIN = "https://ducklog.feifeiduck.cn";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -24,6 +24,8 @@ const DEFAULTS = {
   history_on_played: true,
   progress_throttle_minutes: 10,
   history_dedupe_minutes: 1440,
+  // 没单独绑定 Ducklog 账号的用户：true=沿用默认账号（现状），false=跳过不记
+  unmapped_use_default: true,
 };
 
 // ---------- 与 Ducklog 语义对齐的常量 ----------
@@ -321,6 +323,25 @@ async function saveState(ctx, state) {
       state.scope = memState.scope || state.scope;
     }
   }
+  if (memState && memState.accounts && typeof memState.accounts === "object") {
+    const mine = ensureAccounts(state);
+    for (const [k, m] of Object.entries(memState.accounts)) {
+      const cur = mine[k];
+      if (!cur || typeof cur !== "object") {
+        mine[k] = m;
+        continue;
+      }
+      const mExp = Date.parse(m?.expires_at || 0) || 0;
+      const cExp = Date.parse(cur.expires_at || 0) || 0;
+      if (mExp > cExp) {
+        cur.access_token = m.access_token;
+        cur.refresh_token = m.refresh_token || cur.refresh_token;
+        cur.expires_at = m.expires_at;
+        cur.scope = m.scope || cur.scope;
+        if (m.needs_reauth !== undefined) cur.needs_reauth = m.needs_reauth;
+      }
+    }
+  }
   state.updated_at = new Date().toISOString();
   memState = { ...state };
   await kvPut(ctx, KV_STATE_KEY, state);
@@ -335,10 +356,20 @@ function applyToken(state, json) {
   state.scope = json.scope || state.scope || "public";
 }
 
-function tokenPayload(ctx, extra = {}) {
-  const body = { client_id: String(ctx.config.client_id || ""), ...extra };
-  if (ctx.config.client_secret) body.client_secret = String(ctx.config.client_secret);
+function tokenPayload(ctx, extra = {}, acct) {
+  // 指定账号时可带自己的 Client ID/Secret（Ducklog 一个应用只能绑一个账号时，一人一个应用）
+  const clientId = String((acct && acct.client_id) || ctx.config.client_id || "");
+  const body = { client_id: clientId, ...extra };
+  const secret = (acct && acct.client_secret) || ctx.config.client_secret;
+  if (secret) body.client_secret = String(secret);
   return body;
+}
+
+function accountClient(ctx, acct) {
+  return {
+    clientId: String((acct && acct.client_id) || ctx.config.client_id || ""),
+    clientSecret: String((acct && acct.client_secret) || ctx.config.client_secret || ""),
+  };
 }
 
 let refreshPromise = null;
@@ -470,6 +501,228 @@ async function apiCall(ctx, state, path, { method = "POST", body } = {}) {
     logStatus("token.invalid", { path, cleared: true, needs_device_flow: true });
   }
   return res;
+}
+
+// ---------- 多用户账号的令牌与 API 调用（与默认账号互不影响） ----------
+const accountRefreshInflight = new Map();
+
+async function refreshAccountToken(ctx, state, key, acct) {
+  if (!acct?.refresh_token) return false;
+  let p = accountRefreshInflight.get(key);
+  if (!p) {
+    p = (async () => {
+      const res = await duckFetch(`${authBase(ctx.config)}/oauth/token`, {
+        method: "POST",
+        clientId: accountClient(ctx, acct).clientId,
+        body: tokenPayload(ctx, { refresh_token: acct.refresh_token, grant_type: "refresh_token" }, acct),
+      });
+      if (res.ok && res.json?.access_token) {
+        applyToken(acct, res.json);
+        acct.needs_reauth = false;
+        await saveState(ctx, state);
+        logStatus("account.token.refreshed", { account: key, expires_at: acct.expires_at });
+        return true;
+      }
+      if (res.status === 0 || res.status === 429 || res.status >= 500) {
+        logStatus("account.token.refresh_retry", { account: key, status: res.status });
+        return false;
+      }
+      acct.access_token = undefined;
+      acct.expires_at = undefined;
+      acct.token_error = shortText(res.text);
+      acct.needs_reauth = true;
+      acct.token_invalid_at = new Date().toISOString();
+      await saveState(ctx, state);
+      logStatus("account.token.refresh_failed", { account: key, status: res.status });
+      await notifyOnce(
+        ctx,
+        state,
+        `account_reauth:${key}`,
+        NOTIFY_DEDUPE_MS,
+        `Ducklog 需要重新授权（${accountLabel(state, key)}）`,
+        `该用户的刷新令牌已失效（HTTP ${res.status}），请在插件配置的「配对目标用户」填 ${accountLabel(state, key)} 后重新勾选「获取配对码」。`,
+        "warning",
+      );
+      return false;
+    })().finally(() => accountRefreshInflight.delete(key));
+    accountRefreshInflight.set(key, p);
+  }
+  return await p;
+}
+
+async function ensureAccountToken(ctx, state, key, acct) {
+  if (!acct.access_token) return null;
+  const exp = acct.expires_at ? Date.parse(acct.expires_at) : 0;
+  if (exp && exp - Date.now() < TOKEN_REFRESH_AHEAD_MS) await refreshAccountToken(ctx, state, key, acct);
+  return acct.access_token || null;
+}
+
+async function accountApiCall(ctx, state, key, acct, path, { method = "POST", body } = {}) {
+  const token = await ensureAccountToken(ctx, state, key, acct);
+  if (!token) return { status: 0, ok: false, skipped: "account_no_token", text: "" };
+  const send = (tok) =>
+    duckFetch(`${apiBase(ctx.config)}${path}`, { method, token: tok, clientId: accountClient(ctx, acct).clientId, body });
+  const res = await send(token);
+  if (res.status !== 401) return res;
+  if (acct.refresh_token && (await refreshAccountToken(ctx, state, key, acct))) {
+    return send(acct.access_token);
+  }
+  acct.access_token = undefined;
+  acct.expires_at = undefined;
+  acct.needs_reauth = true;
+  acct.token_invalid_at = new Date().toISOString();
+  acct.token_error = shortText(res.text);
+  await saveState(ctx, state);
+  logStatus("account.token.invalid", { account: key, path });
+  return res;
+}
+
+// ---------- 多用户设备码授权 ----------
+async function startAccountDevice(ctx, state, key) {
+  const acct = ensureAccount(state, key);
+  // 可选：该用户专用 Client（留空沿用全局；会一直存到账号记录里，续期/调用都用它）
+  const cid = String(ctx.config.pairing_client_id || "").trim();
+  const csec = String(ctx.config.pairing_client_secret || "").trim();
+  if (cid) acct.client_id = cid;
+  if (csec) acct.client_secret = csec;
+  const c = accountClient(ctx, acct);
+  if (!c.clientId) return { skipped: "missing_client_id" };
+  const res = await duckFetch(`${authBase(ctx.config)}/oauth/device/code`, {
+    method: "POST",
+    clientId: c.clientId,
+    body: tokenPayload(ctx, {}, acct),
+  });
+  if (!res.ok || !res.json?.device_code) {
+    logWarn("申请用户设备码失败", key, res.status, shortText(res.text));
+    return { ok: false, account: key, status: res.status, error: shortText(res.text) };
+  }
+  const j = res.json;
+  const d = {
+    device_code: j.device_code,
+    user_code: j.user_code,
+    verification_url: j.verification_url || `${authBase(ctx.config)}/activate`,
+    interval: Number(j.interval) || 5,
+    expires_at: new Date(Date.now() + (Number(j.expires_in) || 600) * 1000).toISOString(),
+    requested_at: new Date().toISOString(),
+  };
+  if (!state.account_devices || typeof state.account_devices !== "object") state.account_devices = {};
+  state.account_devices[key] = d;
+  await saveState(ctx, state);
+  const label = accountLabel(state, key);
+  await writeBackConfig(ctx, {
+    pairing_code: d.user_code,
+    pairing_url: d.verification_url,
+    pairing_state: `待激活（${label}）：打开网址输入配对码`,
+    pairing_action: false,
+    user_accounts: accountsSummary(state),
+  });
+  return await announceAccountDevice(ctx, state, key);
+}
+
+async function announceAccountDevice(ctx, state, key) {
+  const d = state.account_devices && state.account_devices[key];
+  if (!d?.user_code) return { skipped: "no_device_code", account: key };
+  const label = accountLabel(state, key);
+  console.log(
+    `[ducklog-sync] 用户 ${label} 设备码授权：打开 ${d.verification_url} 输入 ${d.user_code} ` +
+      `（${Math.max(1, Math.round((Date.parse(d.expires_at) - Date.now()) / 60000))} 分钟内有效）`,
+  );
+  await notifyOnce(
+    ctx,
+    state,
+    `device_code:${key}:${d.user_code}`,
+    NOTIFY_DEDUPE_MS,
+    `Ducklog 授权码 ${d.user_code}（${label}）`,
+    `FBZ 用户 ${label}：打开 ${d.verification_url} 输入授权码 ${d.user_code}（约 10 分钟内有效），请用该用户自己的 Ducklog 账号登录后输入。`,
+    "info",
+  );
+  return {
+    ok: true,
+    account: key,
+    user: label,
+    userCode: d.user_code,
+    verificationUrl: d.verification_url,
+    expiresAt: d.expires_at,
+    hint: `让用户 ${label} 打开 ${d.verification_url} 输入 ${d.user_code}`,
+  };
+}
+
+async function pollAccountDevice(ctx, state, key) {
+  const d = state.account_devices && state.account_devices[key];
+  if (!d?.device_code) return { skipped: "no_device_code", account: key };
+  const label = accountLabel(state, key);
+  const acctExisting = ensureAccount(state, key);
+  const c = accountClient(ctx, acctExisting);
+  if (Date.parse(d.expires_at) < Date.now()) {
+    delete state.account_devices[key];
+    await saveState(ctx, state);
+    await writeBackConfig(ctx, {
+      pairing_state: `${label} 的配对码已过期：重新勾选「获取配对码」再拿一枚`,
+      user_accounts: accountsSummary(state),
+    });
+    return { ok: false, expired: true, account: key };
+  }
+  const res = await duckFetch(`${authBase(ctx.config)}/oauth/device/token`, {
+    method: "POST",
+    clientId: c.clientId,
+    body: tokenPayload(ctx, { code: d.device_code }, acctExisting),
+  });
+  if (res.status === 200 && res.json?.access_token) {
+    const acct = ensureAccount(state, key);
+    applyToken(acct, res.json);
+    acct.needs_reauth = false;
+    acct.token_error = undefined;
+    acct.authorized_at = new Date().toISOString();
+    delete state.account_devices[key];
+    const me = await duckFetch(`${apiBase(ctx.config)}/users/me?extended=full`, {
+      clientId: accountClient(ctx, acct).clientId,
+      token: acct.access_token,
+    });
+    const du = me.json?.username || me.json?.user?.username || null;
+    if (du) acct.ducklog_user = du;
+    await saveState(ctx, state);
+    logStatus("account.device.authorized", { account: key, user: label, ducklog_user: du, expires_at: acct.expires_at });
+    await writeBackConfig(ctx, {
+      pairing_code: "",
+      pairing_url: "",
+      pairing_state: `已授权（${label}）到期 ${acct.expires_at || "未知"}`,
+      pairing_action: false,
+      user_accounts: accountsSummary(state),
+    });
+    await notifyOnce(
+      ctx,
+      state,
+      `account_authorized:${key}`,
+      NOTIFY_DEDUPE_MS,
+      `Ducklog 授权成功（${label}）`,
+      `FBZ 用户 ${label} 已绑定 Ducklog${du ? `（Ducklog 用户 ${du}）` : ""}，该用户的播放与已看记录会同步到自己的账号。`,
+      "success",
+    );
+    return { ok: true, authorized: true, account: key, user: label, expires_at: acct.expires_at };
+  }
+  if (res.status === 400) return { ok: true, pending: true, account: key, interval: d.interval };
+  const reasonMap = { 404: "设备码无效", 409: "设备码已使用", 410: "设备码已过期", 418: "用户拒绝了授权", 429: "请求过于频繁" };
+  const reason = reasonMap[res.status] || "轮询设备码异常";
+  if (res.status === 404 || res.status === 409 || res.status === 410 || res.status === 418) {
+    delete state.account_devices[key];
+    await saveState(ctx, state);
+    await writeBackConfig(ctx, {
+      pairing_state: `${label} 授权未完成（${reason}）：重新勾选「获取配对码」再拿一枚`,
+      user_accounts: accountsSummary(state),
+    });
+    await notifyOnce(
+      ctx,
+      state,
+      `account_device_failed:${key}:${reason}`,
+      NOTIFY_DEDUPE_MS,
+      `Ducklog 授权未完成（${label}）`,
+      `${reason}，请管理员在配置页重新勾选「获取配对码」。`,
+      "warning",
+    );
+    return { ok: false, account: key, status: res.status, reason };
+  }
+  logWarn("用户设备码轮询异常", key, res.status, shortText(res.text));
+  return { ok: false, account: key, status: res.status, reason, pending: true };
 }
 
 function extractProviderIds(source) {
@@ -774,8 +1027,8 @@ const lastProgressAt = new Map();
 const lastKnownProgress = new Map();
 const progressKeyOf = (media) =>
   `${media.mediaType}:${media.showTmdbId || media.tmdbId}:${media.season || 0}:${media.episode || 0}`;
-function rememberProgress(media, progress) {
-  const key = progressKeyOf(media);
+function rememberProgress(media, progress, scopedKey) {
+  const key = scopedKey || progressKeyOf(media);
   lastKnownProgress.set(key, progress);
   if (lastKnownProgress.size > 2000) {
     for (const k of lastKnownProgress.keys()) {
@@ -845,27 +1098,140 @@ async function rememberHistory(ctx, key, at) {
   await kvPut(ctx, KV_HISTORY_KEY, payload);
 }
 
-async function shouldSkipHistory(ctx, media) {
+async function shouldSkipHistory(ctx, media, scopedKey) {
   const minutes = Number(ctx.config.history_dedupe_minutes);
   if (!Number.isFinite(minutes) || minutes <= 0) return false;
   await loadHistorySeen(ctx);
-  const key = progressKeyOf(media);
+  const key = scopedKey || progressKeyOf(media);
   const prev = historySeen.get(key);
   if (!prev) return false;
   return Date.now() - prev < minutes * 60 * 1000;
 }
 
-function shouldThrottle(ctx, media, action) {
+function shouldThrottle(ctx, media, action, scopedKey) {
   if (action !== "progress") return false;
   const minutes = Number(ctx.config.progress_throttle_minutes);
   if (!Number.isFinite(minutes) || minutes <= 0) return false;
-  const key = progressKeyOf(media);
+  const key = scopedKey || progressKeyOf(media);
   const now = Date.now();
   const prev = lastProgressAt.get(key) || 0;
   if (now - prev < minutes * 60 * 1000) return true;
   lastProgressAt.set(key, now);
   if (lastProgressAt.size > 500) lastProgressAt.clear();
   return false;
+}
+
+// ---------- 多用户：按 FBZ 用户各自绑定一个 Ducklog 账号 ----------
+// 默认账号继续用 state 顶层字段（兼容老数据）；额外账号存在 state.accounts[key]，
+// key = "id:<uuid>"（管理员填用户 ID）或 "name:<小写用户名>"（管理员填用户名）。
+const FBZ_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function userTargetKey(raw) {
+  const t = String(raw || "").trim();
+  if (!t) return "";
+  if (FBZ_UUID_RE.test(t)) return `id:${t.toLowerCase()}`;
+  return `name:${t.toLowerCase()}`;
+}
+
+function ensureAccounts(state) {
+  if (!state.accounts || typeof state.accounts !== "object" || Array.isArray(state.accounts)) state.accounts = {};
+  return state.accounts;
+}
+
+function ensureAccount(state, key) {
+  const accounts = ensureAccounts(state);
+  let acct = accounts[key];
+  if (!acct || typeof acct !== "object") {
+    acct = { key, created_at: new Date().toISOString() };
+    if (key.startsWith("id:")) acct.user_id = key.slice(3);
+    if (key.startsWith("name:")) acct.username = key.slice(5);
+    accounts[key] = acct;
+  }
+  return acct;
+}
+
+function accountLabel(state, key) {
+  if (!key) return "默认账号";
+  const a = state.accounts && typeof state.accounts === "object" ? state.accounts[key] : null;
+  return String(firstOf(a?.username, a?.ducklog_user, a?.user_id, key.replace(/^(id|name):/, "")));
+}
+
+function accountsSummary(state) {
+  const accounts = state.accounts && typeof state.accounts === "object" ? Object.entries(state.accounts) : [];
+  if (!accounts.length) return "（还没有单独配对的用户）";
+  return accounts
+    .map(([key, a]) => {
+      const name = accountLabel(state, key);
+      if (!a || !a.access_token) return `${name}（待配对/需重新配对）`;
+      const exp = a.expires_at ? String(a.expires_at).slice(0, 16).replace("T", " ") : "未知";
+      return `${name}（到期 ${exp}）`;
+    })
+    .join("；");
+}
+
+function accountsBrief(state) {
+  const accounts = state.accounts && typeof state.accounts === "object" ? state.accounts : {};
+  return Object.entries(accounts).map(([key, a]) => ({
+    key,
+    user_id: a?.user_id || null,
+    username: a?.username || null,
+    ducklog_user: a?.ducklog_user || null,
+    bound: Boolean(a?.access_token),
+    needs_reauth: a?.needs_reauth === true,
+    expires_at: a?.expires_at || null,
+  }));
+}
+
+// 事件里的 FBZ 用户身份（playback.* 与 user.item.played 都带 userId + username）
+function eventIdentity(ctx) {
+  const r = ctx.request || {};
+  const uid = String(firstOf(r.userId, r.UserId, r.user_id, r.user?.id, r.User?.Id) || "").trim();
+  const uname = String(firstOf(r.username, r.userName, r.user_name, r.user?.name, r.User?.Name) || "").trim();
+  return { uid, uname };
+}
+
+function findAccountKey(state, ident) {
+  const accounts = state.accounts && typeof state.accounts === "object" ? state.accounts : {};
+  if (ident.uid) {
+    for (const [key, a] of Object.entries(accounts)) {
+      if (!a || typeof a !== "object") continue;
+      if (a.user_id === ident.uid || key === `id:${ident.uid.toLowerCase()}`) return key;
+    }
+  }
+  if (ident.uname) {
+    const ln = ident.uname.toLowerCase();
+    for (const [key, a] of Object.entries(accounts)) {
+      if (!a || typeof a !== "object") continue;
+      if (String(a.username || "").toLowerCase() === ln || key === `name:${ln}`) return key;
+    }
+  }
+  return null;
+}
+
+// 这条事件该走哪个 Ducklog 账号：匹配到单独配对的用户就用他的；否则按配置走默认账号或跳过
+function resolveSyncAccount(ctx, state) {
+  const ident = eventIdentity(ctx);
+  const key = findAccountKey(state, ident);
+  if (key) return { key, acct: state.accounts[key], ident };
+  if (!ident.uid && !ident.uname) return { key: "", acct: null, ident };
+  if (ctx.config.unmapped_use_default === false) return { key: null, skipped: "unmapped_user", ident };
+  return { key: "", acct: null, ident };
+}
+
+// 用户名配对的账号在第一次见到真实事件时补上 userId（改名/大小写变化也不丢）
+async function backfillAccount(ctx, state, sel) {
+  const acct = sel.acct;
+  if (!acct || !sel.ident) return;
+  let dirty = false;
+  if (sel.ident.uid && acct.user_id !== sel.ident.uid) {
+    acct.user_id = sel.ident.uid;
+    dirty = true;
+  }
+  if (sel.ident.uname && acct.username !== sel.ident.uname) {
+    acct.username = sel.ident.uname;
+    dirty = true;
+  }
+  if (dirty) await saveState(ctx, state);
 }
 
 // ---------- 核心动作 ----------
@@ -882,6 +1248,20 @@ async function doScrobble(ctx, action) {
     Boolean(media.positionTicks && media.runtimeTicks);
   let progress = computeProgress(media);
 
+  // 这条事件算哪个账号：带 FBZ 用户身份且该用户单独配对过 → 用他自己的 Ducklog 账号
+  let state = null;
+  let sel = { key: "", acct: null, ident: { uid: "", uname: "" } };
+  if (!ctx.dryRun) {
+    state = await loadState(ctx);
+    sel = resolveSyncAccount(ctx, state);
+    if (sel.skipped) {
+      logStatus("account.skip", { reason: sel.skipped, user: sel.ident.uname || sel.ident.uid || null });
+      return { skipped: sel.skipped, user: sel.ident.uname || sel.ident.uid || null };
+    }
+    if (sel.acct) await backfillAccount(ctx, state, sel);
+  }
+  const key = sel.key ? `${sel.key}|${progressKeyOf(media)}` : progressKeyOf(media);
+
   if (!hasIds(media)) {
     return { skipped: "missing_tmdb_id", mediaType: media.mediaType, title: media.title || null };
   }
@@ -891,14 +1271,13 @@ async function doScrobble(ctx, action) {
   }
   // stop 偶尔不带位置：退回本进程最后上报过的进度，绝不拿 0.1 覆盖已有续播记录
   if (!progressKnown && action === "stop") {
-    const remembered = lastKnownProgress.get(progressKeyOf(media));
+    const remembered = lastKnownProgress.get(key);
     if (!remembered) return { skipped: "missing_progress", action, mediaType: media.mediaType };
     progress = remembered;
   }
   if (progress <= 0 && (action === "start" || action === "stop")) progress = 0.1;
-  if (shouldThrottle(ctx, media, action)) return { skipped: "throttled", action };
+  if (shouldThrottle(ctx, media, action, key)) return { skipped: "throttled", action };
 
-  const key = progressKeyOf(media);
   if (action === "stop") {
     const prev = recentStops.get(key);
     if (prev && Date.now() - prev.at < STOP_DEDUPE_MS) {
@@ -912,13 +1291,26 @@ async function doScrobble(ctx, action) {
   if (ctx.dryRun) return { dryRun: true, action, endpoint, progress, body };
 
   const stopRec = action === "stop" ? beginStop(key, progress) : null;
-  const state = await loadState(ctx);
-  if (!state.access_token) {
+  if (sel.key ? !sel.acct?.access_token : !state.access_token) {
     if (stopRec) stopRec.done = true;
+    if (sel.key) {
+      await notifyOnce(
+        ctx,
+        state,
+        `account_not_bound:${sel.key}`,
+        NOTIFY_DEDUPE_MS,
+        `Ducklog 未绑定（${accountLabel(state, sel.key)}）`,
+        `FBZ 用户 ${accountLabel(state, sel.key)} 还没有绑定 Ducklog 账号（或令牌失效），请管理员在插件配置里为其取配对码。`,
+        "warning",
+      );
+      return { skipped: "account_not_bound", account: sel.key, user: sel.ident.uname || null };
+    }
     return { skipped: "no_token", hint: "等待 Ducklog 设备码授权完成" };
   }
 
-  const res = await apiCall(ctx, state, endpoint, { method: "POST", body });
+  const res = sel.key
+    ? await accountApiCall(ctx, state, sel.key, sel.acct, endpoint, { method: "POST", body })
+    : await apiCall(ctx, state, endpoint, { method: "POST", body });
   // 响应 action=scrobble 表示服务端已按阈值记了观看；409 = 1 小时内已经记过
   const respAction = res.json && typeof res.json === "object" ? res.json.action : null;
   const watched =
@@ -940,13 +1332,13 @@ async function doScrobble(ctx, action) {
     watched,
   });
   if (res.ok) {
-    rememberProgress(media, progress);
+    rememberProgress(media, progress, key);
     if (watched) await rememberHistory(ctx, key, Date.now());
     return { ok: true, action, progress, tmdb: media.showTmdbId || media.tmdbId };
   }
   if (res.status === 409) {
     // 1 小时内重复 stop：观看已经记过；写进去重缓存，后续 user.item.played 不再补写历史
-    rememberProgress(media, progress);
+    rememberProgress(media, progress, key);
     if (action === "stop") await rememberHistory(ctx, key, Date.now());
     return { ok: true, action, duplicate: true };
   }
@@ -972,9 +1364,29 @@ async function doHistory(ctx) {
   if (ctx.dryRun) return { dryRun: true, endpoint: "/sync/history", body };
 
   const state = await loadState(ctx);
-  if (!state.access_token) return { skipped: "no_token" };
+  const sel = resolveSyncAccount(ctx, state);
+  if (sel.skipped) {
+    logStatus("account.skip", { reason: sel.skipped, user: sel.ident.uname || sel.ident.uid || null });
+    return { skipped: sel.skipped, user: sel.ident.uname || sel.ident.uid || null };
+  }
+  if (sel.acct) await backfillAccount(ctx, state, sel);
+  if (sel.key ? !sel.acct?.access_token : !state.access_token) {
+    if (sel.key) {
+      await notifyOnce(
+        ctx,
+        state,
+        `account_not_bound:${sel.key}`,
+        NOTIFY_DEDUPE_MS,
+        `Ducklog 未绑定（${accountLabel(state, sel.key)}）`,
+        `FBZ 用户 ${accountLabel(state, sel.key)} 还没有绑定 Ducklog 账号（或令牌失效），请管理员在插件配置里为其取配对码。`,
+        "warning",
+      );
+      return { skipped: "account_not_bound", account: sel.key, user: sel.ident.uname || null };
+    }
+    return { skipped: "no_token" };
+  }
 
-  const histKey = progressKeyOf(media);
+  const histKey = sel.key ? `${sel.key}|${progressKeyOf(media)}` : progressKeyOf(media);
   const skipDuplicate = (via) => {
     logStatus("history.dedupe", {
       via,
@@ -985,18 +1397,20 @@ async function doHistory(ctx) {
     return { skipped: "duplicate_history", tmdb: media.showTmdbId || media.tmdbId };
   };
   // 窗口内重复标记直接跳过，别在 Ducklog 里堆重复历史
-  if (await shouldSkipHistory(ctx, media)) return skipDuplicate("window");
+  if (await shouldSkipHistory(ctx, media, histKey)) return skipDuplicate("window");
 
   // 结束播放时 playback.stopped（→ /scrobble/stop 达到阈值已让 Ducklog 记了观看）与
   // user.item.played（→ 这里）几乎同时到达：先等同一集的 stop 落定，避免再写一条 /sync/history
   if (await waitWatchedByStop(histKey)) return skipDuplicate("scrobble_stop");
   // 等待期间并发的另一次标记可能已写入去重缓存，再查一次
-  if (await shouldSkipHistory(ctx, media)) return skipDuplicate("window");
+  if (await shouldSkipHistory(ctx, media, histKey)) return skipDuplicate("window");
 
-  const res = await apiCall(ctx, state, "/sync/history", { method: "POST", body });
+  const res = sel.key
+    ? await accountApiCall(ctx, state, sel.key, sel.acct, "/sync/history", { method: "POST", body })
+    : await apiCall(ctx, state, "/sync/history", { method: "POST", body });
   logStatus("history", { status: res.status, ok: res.ok, added: res.json?.added ?? null });
   if (res.ok) {
-    await rememberHistory(ctx, progressKeyOf(media), Date.now());
+    await rememberHistory(ctx, histKey, Date.now());
     return { ok: true, added: res.json?.added ?? null };
   }
   logWarn("写入观看历史失败", res.status, shortText(res.text));
@@ -1174,33 +1588,50 @@ async function doTick(ctx) {
   // 都重新申请设备码并推一条通知（诊断包里 49 个 tick → 49 条通知的根因）。
   // 改为本地 ack：一次勾选只处理一次，配置被重置为 false 后才允许下次取码。
   const pairingWanted = ctx.config.pairing_action === true;
-  if (!pairingWanted && state.pairing_action_ack === true) {
-    state.pairing_action_ack = false;
-    state.pairing_stuck_logged = false;
-    await saveState(ctx, state);
-    logStatus("pairing.ack.reset", { reason: "config_cleared" });
+  const targetKey = userTargetKey(ctx.config.pairing_user);
+  // 1.2.11 的布尔 ack 升级成「已处理的目标」字符串（"" = 默认账号）
+  if (state.pairing_handled_target === undefined && state.pairing_action_ack === true) {
+    state.pairing_handled_target = "";
   }
-  if (pairingWanted) {
-    if (state.pairing_action_ack === true) {
-      if (state.pairing_stuck_logged !== true) {
-        state.pairing_stuck_logged = true;
-        await saveState(ctx, state);
-        logStatus("pairing.action.ignored", { reason: "already_handled_config_stuck_true" });
-      }
-    } else {
-      const hadToken = Boolean(state.access_token);
-      const pendingValid = state.device?.device_code && Date.parse(state.device.expires_at || 0) > Date.now();
-      // 已有仍有效的配对码就复用它，不重复申请新码
-      summary.device = pendingValid ? await announceDevice(ctx, state) : await startDeviceFlow(ctx, state);
-      state.pairing_action_ack = true;
+  if (!pairingWanted) {
+    if (state.pairing_handled_target !== undefined || state.pairing_action_ack === true) {
+      state.pairing_action_ack = false;
+      state.pairing_handled_target = undefined;
+      state.pairing_stuck_logged = false;
       await saveState(ctx, state);
-      if (hadToken) {
-        summary.token = "present";
-        summary.expires_at = state.expires_at || null;
-        summary.note = "已有令牌继续生效，完成新配对后切换";
-      }
-      return summary;
+      logStatus("pairing.ack.reset", { reason: "config_cleared" });
     }
+  } else if (state.pairing_handled_target === targetKey) {
+    if (state.pairing_stuck_logged !== true) {
+      state.pairing_stuck_logged = true;
+      await saveState(ctx, state);
+      logStatus("pairing.action.ignored", { reason: "already_handled_config_stuck_true", target: targetKey || "(default)" });
+    }
+  } else if (targetKey) {
+    // 指定了用户（多用户）：给这个用户单独申请设备码，绑定他自己的 Ducklog 账号
+    const d = state.account_devices && state.account_devices[targetKey];
+    const pendingValid = d?.device_code && Date.parse(d.expires_at || 0) > Date.now();
+    summary.account_device = pendingValid
+      ? await announceAccountDevice(ctx, state, targetKey)
+      : await startAccountDevice(ctx, state, targetKey);
+    state.pairing_handled_target = targetKey;
+    state.pairing_action_ack = false;
+    await saveState(ctx, state);
+    return summary;
+  } else {
+    const hadToken = Boolean(state.access_token);
+    const pendingValid = state.device?.device_code && Date.parse(state.device.expires_at || 0) > Date.now();
+    // 已有仍有效的配对码就复用它，不重复申请新码
+    summary.device = pendingValid ? await announceDevice(ctx, state) : await startDeviceFlow(ctx, state);
+    state.pairing_handled_target = "";
+    state.pairing_action_ack = true;
+    await saveState(ctx, state);
+    if (hadToken) {
+      summary.token = "present";
+      summary.expires_at = state.expires_at || null;
+      summary.note = "已有令牌继续生效，完成新配对后切换";
+    }
+    return summary;
   }
 
   // 已挂起的配对码：每轮轮询一次。有令牌时也必须轮，否则换号那条路永远生效不了
@@ -1232,6 +1663,15 @@ async function doTick(ctx) {
         logStatus("device.renew", { previous: "expired" });
         summary.device = await startDeviceFlow(ctx, state);
       }
+    }
+  }
+
+  // 多用户：各自挂起的设备码（不自动续码；过期/失效后由管理员重新勾选「获取配对码」）
+  if (state.account_devices && typeof state.account_devices === "object") {
+    for (const key of Object.keys(state.account_devices)) {
+      const polled = await pollAccountDevice(ctx, state, key);
+      if (!summary.account_devices) summary.account_devices = {};
+      summary.account_devices[key] = polled;
     }
   }
 
@@ -1350,12 +1790,21 @@ async function doStatus(ctx) {
     device: state.device
       ? { user_code: state.device.user_code, verification_url: state.device.verification_url, expires_at: state.device.expires_at }
       : null,
+    accounts: accountsBrief(state),
+    account_devices: state.account_devices && typeof state.account_devices === "object"
+      ? Object.fromEntries(
+          Object.entries(state.account_devices).map(([k, d]) => [k, { user_code: d.user_code, expires_at: d.expires_at }]),
+        )
+      : {},
     problems: !ctx.hostToken
       ? ["启动阶段（尚无宿主执行令牌），配置与令牌状态将在首次事件派发时读取"]
       : [
           !ctx.config.client_id && "缺少 client_id（Ducklog → Settings → Developer Apps）",
           !ctx.hostBase && "缺少 FBZ 地址（配置 fbz_base_url 或环境变量 FBZ_BASE_URL）",
           !state.access_token && !state.device && "尚无令牌（等待设备码授权）",
+          ...accountsBrief(state)
+            .filter((a) => a.needs_reauth || !a.bound)
+            .map((a) => `用户 ${a.username || a.user_id || a.key} 未绑定或需重新配对`),
         ].filter(Boolean),
   };
   logStatus("status", snapshot);

@@ -393,6 +393,224 @@ async function hostChecks() {
   mock.close();
 }
 
+// ---------- 多用户：按 FBZ 用户各自取码绑定自己的 Ducklog 账号 ----------
+async function multiUserChecks() {
+  const http = await import("node:http");
+  const kv = {};
+  const notes = [];
+  const calls = [];
+  const issued = [];
+  let authorized = false;
+  const mock = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const url = new URL(req.url, "http://127.0.0.1");
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? JSON.parse(raw) : {};
+      const send = (code, obj) => {
+        const b = Buffer.from(JSON.stringify(obj));
+        res.writeHead(code, { "Content-Type": "application/json", "Content-Length": b.length });
+        res.end(b);
+      };
+      const auth = String(req.headers.authorization || "");
+      if (url.pathname === "/api/plugin/kv/duck.state") {
+        if (req.method === "GET") {
+          return kv["duck.state"] ? send(200, { value: kv["duck.state"] }) : send(404, { error: "not_found" });
+        }
+        if (req.method === "PUT") {
+          kv["duck.state"] = body.value;
+          return send(200, { ok: true });
+        }
+      }
+      if (url.pathname === "/api/plugin/notifications") {
+        notes.push(body);
+        return send(202, { ok: true });
+      }
+      if (url.pathname === "/api/plugin/config") return send(200, { values: {} });
+      if (url.pathname.startsWith("/api/admin/plugins/")) return send(401, { error: "AUTH_REQUIRED" });
+      if (url.pathname === "/oauth/device/code") {
+        const n = issued.length + 1;
+        const d = { device_code: `dc-u${n}`, user_code: `UCU${n}`, token: `tok-${n}`, codeClient: String(req.headers["trakt-api-key"] || "") };
+        issued.push(d);
+        return send(200, {
+          device_code: d.device_code,
+          user_code: d.user_code,
+          verification_url: "https://ducklog.example/activate",
+          interval: 5,
+          expires_in: 600,
+        });
+      }
+      if (url.pathname === "/oauth/device/token") {
+        const d = issued.find((x) => x.device_code === body.code);
+        if (d) d.tokenClient = String(req.headers["trakt-api-key"] || "");
+        if (authorized && d) {
+          return send(200, {
+            access_token: d.token,
+            token_type: "bearer",
+            expires_in: 3600,
+            refresh_token: `rt-${d.token}`,
+            scope: "public",
+          });
+        }
+        return send(400, { error: "authorization_pending" });
+      }
+      if (url.pathname === "/users/me") {
+        const tok = auth.replace(/^Bearer\s+/i, "");
+        return send(200, { username: `duck-${tok}` });
+      }
+      if (url.pathname.startsWith("/scrobble/") || url.pathname === "/sync/history") {
+        calls.push({ path: url.pathname, auth, body });
+        if (url.pathname === "/sync/history") return send(201, { added: { movies: 1 } });
+        return send(201, { action: "scrobble", watched: true });
+      }
+      send(404, { error: "not_found" });
+    });
+  });
+  await new Promise((r) => mock.listen(0, "127.0.0.1", r));
+  const mockBase = `http://127.0.0.1:${mock.address().port}`;
+  const cfg = {
+    client_id: "selftest-client",
+    auto_device_login: true,
+    pairing_action: true,
+    pairing_user: "alice",
+    unmapped_use_default: false,
+    fbz_base_url: mockBase,
+    auth_domain: mockBase,
+    api_domain: mockBase,
+    fbz_admin_token: "bad-admin-token",
+    progress_throttle_minutes: 0,
+    history_dedupe_minutes: 0,
+  };
+  const send = async (handler, hookEvent, request, extra = {}) => {
+    const res = await fetch(`${BASE}/hook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-FBZ-Plugin-Secret": SECRET,
+        "X-FBZ-Plugin-Token": "host-token",
+      },
+      body: JSON.stringify({
+        invocation: "async",
+        pluginId: "duck.sync.ducklog",
+        hookEvent,
+        handler,
+        config: cfg,
+        request,
+        ...extra,
+      }),
+    });
+    return await res.json();
+  };
+  const tick = () => send("sync.tick", "scheduler.tick", {});
+
+  await tick();
+  check("指定用户取码：通知标题带用户名与码", notes.length === 1 && /UCU1/.test(notes[0].title || "") && /alice/.test(notes[0].title || ""), notes);
+  check("指定用户取码：设备码挂在该用户名下", kv["duck.state"]?.account_devices?.["name:alice"]?.user_code === "UCU1", kv["duck.state"]?.account_devices);
+  check("指定用户取码：不污染默认账号", !kv["duck.state"]?.device, kv["duck.state"]?.device);
+  await tick();
+  check("指定用户取码：配置卡 true 不重复换码/通知", notes.length === 1 && kv["duck.state"]?.account_devices?.["name:alice"]?.user_code === "UCU1", notes.length);
+
+  authorized = true;
+  await tick();
+  const alice = kv["duck.state"]?.accounts?.["name:alice"];
+  check("用户取码成功后写入该用户账号令牌", alice?.access_token === "tok-1" && Boolean(alice?.refresh_token), alice);
+  check("记录 Ducklog 账号名", alice?.ducklog_user === "duck-tok-1", alice?.ducklog_user);
+  check("授权成功通知只推一次", notes.length === 2 && /授权成功（alice）/.test(notes[1]?.title || ""), notes.map((n) => n.title));
+  await tick();
+  check("用户授权后不再重复通知", notes.length === 2, notes.length);
+
+  const uuidA = "8228294f-996e-42f6-99e4-f37e80cd2f72";
+  const stopAlice = await send(
+    "playback.stop",
+    "playback.stopped",
+    {
+      item: { id: "item-m1", itemType: "Movie", title: "沙丘", providerIds: { Tmdb: "438631" } },
+      userId: uuidA,
+      username: "alice",
+      positionTicks: 92000000000,
+      runtimeTicks: 93000000000,
+    },
+  );
+  const callAlice = calls[calls.length - 1];
+  check(
+    "alice 的播放用 alice 自己的令牌上报",
+    callAlice?.path === "/scrobble/stop" && callAlice?.auth === "Bearer tok-1" && stopAlice?.result?.ok !== false,
+    { callAlice, result: stopAlice?.result },
+  );
+  check("用户名配对的账号补上了 userId", kv["duck.state"]?.accounts?.["name:alice"]?.user_id === uuidA, kv["duck.state"]?.accounts?.["name:alice"]?.user_id);
+
+  const histAlice = await send("history.played", "user.item.played", {
+    item: { id: "item-m2", itemType: "Movie", title: "盗梦空间", providerIds: { Tmdb: "27205" } },
+    userId: uuidA,
+    username: "alice",
+    played: true,
+  });
+  const callHist = calls[calls.length - 1];
+  check(
+    "alice 的「标记已看」也走 alice 的令牌",
+    callHist?.path === "/sync/history" && callHist?.auth === "Bearer tok-1" && histAlice?.result?.ok === true,
+    { callHist, result: histAlice?.result },
+  );
+
+  const before = calls.length;
+  const bobStop = await send("playback.stop", "playback.stopped", {
+    item: { id: "item-m3", itemType: "Movie", title: "未知用户影片", providerIds: { Tmdb: "501" } },
+    userId: "11111111-2222-3333-4444-555555555555",
+    username: "bob",
+    positionTicks: 50000000000,
+    runtimeTicks: 93000000000,
+  });
+  check("未配对用户按策略跳过（不上报）", bobStop?.result?.skipped === "unmapped_user" && calls.length === before, bobStop?.result);
+
+  // 改回沿用默认账号：未配对用户用默认令牌
+  cfg.unmapped_use_default = true;
+  kv["duck.state"].access_token = "default-tok";
+  kv["duck.state"].expires_at = new Date(Date.now() + 3600 * 1000).toISOString();
+  const bobStop2 = await send("playback.stop", "playback.stopped", {
+    item: { id: "item-m4", itemType: "Movie", title: "默认账号影片", providerIds: { Tmdb: "502" } },
+    userId: "11111111-2222-3333-4444-555555555555",
+    username: "bob",
+    positionTicks: 50000000000,
+    runtimeTicks: 93000000000,
+  });
+  const callBob = calls[calls.length - 1];
+  check(
+    "未配对用户在策略允许时沿用默认账号",
+    callBob?.path === "/scrobble/stop" && /^Bearer /.test(callBob?.auth || "") && callBob?.auth !== "Bearer tok-1" && bobStop2?.result?.ok === true,
+    { callBob, result: bobStop2?.result },
+  );
+
+  // 换一个目标用户（填用户 ID）→ 新开一个设备码，不影响 alice
+  cfg.pairing_user = "11111111-2222-3333-4444-555555555555";
+  await tick();
+  check(
+    "改填用户 ID 也能取码（按 id 建账号）",
+    kv["duck.state"]?.account_devices?.["id:11111111-2222-3333-4444-555555555555"]?.user_code === "UCU2",
+    kv["duck.state"]?.account_devices,
+  );
+  check("换目标用户后才推新通知", notes.length === 3 && /UCU2/.test(notes[2]?.title || ""), notes.map((n) => n.title));
+
+  // 每用户单独建了 Ducklog 应用时：可填该用户专用 Client ID（留空沿用全局）
+  cfg.pairing_user = "carol";
+  cfg.pairing_client_id = "carol-client";
+  await tick();
+  const dCarol = issued[issued.length - 1];
+  check("指定用户的专用 Client ID 用于申请设备码", /UCU3/.test(dCarol?.user_code || "") && dCarol?.codeClient === "carol-client", dCarol);
+  await tick();
+  check(
+    "专用 Client 账号令牌兑换也用该 Client",
+    dCarol?.tokenClient === "carol-client" &&
+      kv["duck.state"]?.accounts?.["name:carol"]?.access_token === "tok-3" &&
+      kv["duck.state"]?.accounts?.["name:carol"]?.client_id === "carol-client",
+    { dCarol, carol: kv["duck.state"]?.accounts?.["name:carol"] },
+  );
+  check("未填专用 Client 的账号仍用全局 Client", issued[0]?.codeClient === "selftest-client" && issued[0]?.tokenClient === "selftest-client", issued[0]);
+
+  mock.closeAllConnections?.();
+  mock.close();
+}
+
 async function liveChecks() {
   const clientId = process.env.DUCKLOG_CLIENT_ID;
   const token = process.env.DUCKLOG_ACCESS_TOKEN;
@@ -419,6 +637,7 @@ try {
   console.log(`插件自检 @ ${PLUGIN_DIR}\n`);
   await localChecks();
   await hostChecks();
+  await multiUserChecks();
   await liveChecks();
 } catch (err) {
   console.log(`FAIL  自检异常：${err.message}`);

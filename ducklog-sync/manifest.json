@@ -1,7 +1,7 @@
 {
   "id": "duck.sync.ducklog",
   "name": "Ducklog 观影同步",
-  "version": "1.2.11",
+  "version": "1.2.12",
   "apiVersion": "1",
   "runtime": "http",
   "entrypoint": "http://host.docker.internal:19190/hook",
@@ -9,7 +9,7 @@
     "kind": "node",
     "script": "server.mjs"
   },
-  "description": "把 FBZ 的播放开始/暂停/进度/结束与「标记已看」同步到 Ducklog（Trakt API v2 兼容）。真实播放事件只带条目 ID 时自动向上解析剧集层级与 TMDB，令牌设备码授权一次后自动续期，无需手工维护。",
+  "description": "把 FBZ 的播放开始/暂停/进度/结束与「标记已看」同步到 Ducklog（Trakt API v2 兼容）。真实播放事件只带条目 ID 时自动向上解析剧集层级与 TMDB，令牌设备码授权一次后自动续期，无需手工维护。支持按 FBZ 用户分别绑定各自的 Ducklog 账号（多用户分流）。",
   "permissions": [
     {
       "key": "playback.read",
@@ -247,6 +247,46 @@
       "required": false,
       "group": "4. 高级",
       "helpText": "在 FBZ「API 令牌」页新建 admin 作用域令牌后粘贴到这里。有它插件才能把配对码与激活网址自动写回上面几个字段；不填则只能看通知请求页与日志。"
+    },
+    {
+      "key": "pairing_user",
+      "label": "配对目标用户（留空=默认账号）",
+      "type": "string",
+      "required": false,
+      "group": "5. 多用户",
+      "helpText": "填 FBZ 用户名或用户 ID（如 alice 或 8228294f-…），保存后再勾选「① 获取配对码」，码就绑定到这个用户自己的 Ducklog 账号。留空＝原来的默认账号。"
+    },
+    {
+      "key": "pairing_client_id",
+      "label": "该用户的 Client ID（可选）",
+      "type": "string",
+      "required": false,
+      "group": "5. 多用户",
+      "helpText": "只有该用户单独建了 Ducklog 应用时才填；留空沿用「1. 连接」的 Client ID（一个应用绑定多个账号时用全局那个）。"
+    },
+    {
+      "key": "pairing_client_secret",
+      "label": "该用户的 Client Secret（可选）",
+      "type": "secret",
+      "required": false,
+      "group": "5. 多用户",
+      "helpText": "该用户的应用是 Confidential 客户端时才需要；留空沿用全局 Client Secret。"
+    },
+    {
+      "key": "unmapped_use_default",
+      "label": "未配对用户沿用默认账号",
+      "type": "boolean",
+      "required": false,
+      "group": "5. 多用户",
+      "helpText": "勾选（默认）：没有单独配对的用户继续同步到默认账号；不勾：只同步已单独配对的用户，其他用户直接跳过。"
+    },
+    {
+      "key": "user_accounts",
+      "label": "已配对用户（自动维护）",
+      "type": "string",
+      "required": false,
+      "group": "5. 多用户",
+      "helpText": "插件自动写入：已单独配对的用户与令牌到期时间；只读展示，改它没有意义。"
     }
   ],
   "uiBlocks": [
