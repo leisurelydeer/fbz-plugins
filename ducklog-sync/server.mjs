@@ -4,14 +4,18 @@ import http from "node:http";
 import crypto from "node:crypto";
 
 const PLUGIN_ID = "duck.sync.ducklog";
-const VERSION = "1.2.16";
+const VERSION = "1.2.17";
 const DEFAULT_API_DOMAIN = "https://ducklog-api.feifeiduck.cn";
 const DEFAULT_AUTH_DOMAIN = "https://ducklog.feifeiduck.cn";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const KV_STATE_KEY = "duck.state";
 // 进程内状态镜像：协调「后台试跑」（无宿主令牌，不能读写 KV）与「定时任务」（可写 KV）
 let memState = {};
-const UPSTREAM_TIMEOUT_MS = 8000;
+// 单次外呼上限 & 单个 hook 的总时间预算：宿主 PLUGIN_TIMEOUT_MS 默认 5000ms，
+// 预算必须明显低于它，否则宿主会判 “plugin execution timed out” 并重试，弱机（low 内存档）
+// 上会把 DB 连接池与内存一起拖垮
+const UPSTREAM_TIMEOUT_MS = 4500;
+const HOOK_BUDGET_MS = 4200;
 const TOKEN_REFRESH_AHEAD_MS = 10 * 60 * 1000;
 // 定时任务改成 1 分钟后不能每分钟都去 Ducklog 校验令牌，这里做最小间隔
 const TOKEN_VERIFY_INTERVAL_MS = 30 * 60 * 1000;
@@ -72,6 +76,17 @@ const compact = (obj, max = 600) => {
 };
 const logStatus = (tag, data) => console.log(`[ducklog-sync] ${tag} ${compact(data)}`);
 
+// 本轮 hook 剩余时间预算（ms）；ctx.deadline 在 server 分发时写入
+function deadlineLeft(ctx) {
+  if (!ctx || !ctx.deadline) return Infinity;
+  return ctx.deadline - Date.now();
+}
+function budgetTimeout(ctx, cap) {
+  const left = deadlineLeft(ctx);
+  if (left <= 50) return 0;
+  return Math.max(50, Math.min(cap, left));
+}
+
 const apiBase = (cfg) => trimSlash(cfg.api_domain || DEFAULT_API_DOMAIN);
 const authBase = (cfg) => trimSlash(cfg.auth_domain || DEFAULT_AUTH_DOMAIN);
 
@@ -107,6 +122,8 @@ function resolveHostBase(cfg, headers) {
 async function hostFetch(ctx, path, init = {}) {
   if (!ctx.hostBase) throw new Error("未配置 FBZ 地址，无法调用宿主 Host API");
   if (!ctx.hostToken) throw new Error("缺少 X-FBZ-Plugin-Token，宿主未签发执行令牌");
+  const tmo = budgetTimeout(ctx, UPSTREAM_TIMEOUT_MS);
+  if (!tmo) throw new Error("deadline_exceeded");
   const res = await fetch(`${ctx.hostBase}${path}`, {
     ...init,
     headers: {
@@ -114,7 +131,7 @@ async function hostFetch(ctx, path, init = {}) {
       "X-FBZ-Plugin-Token": ctx.hostToken,
       ...(init.headers || {}),
     },
-    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    signal: AbortSignal.timeout(tmo),
   });
   const text = await res.text();
   if (!res.ok) {
@@ -175,7 +192,8 @@ async function notify(ctx, title, message, level = "info") {
       return true;
     } catch (err) {
       lastError = String(err.message || "");
-      if (!lastError.includes("no enabled global notification targets")) {
+      // 宿主两种措辞：no enabled global notification targets / no enabled notification targets for channel `x`
+      if (!lastError.includes("notification targets")) {
         logWarn("通知发送失败", lastError);
         return false;
       }
@@ -201,7 +219,14 @@ async function notifyOnce(ctx, state, key, ttlMs, title, message, level = "info"
   const ok = await notify(ctx, title, message, level);
   if (ok) {
     seen[key] = Date.now();
-    state.notify_seen = seen;
+    // 只留最近 120 条，防止 KV 状态随时间无限膨胀（每轮 tick 都要整份读回）
+    const entries = Object.entries(seen);
+    if (entries.length > 120) {
+      entries.sort((a, b) => Number(b[1]) - Number(a[1]));
+      state.notify_seen = Object.fromEntries(entries.slice(0, 60));
+    } else {
+      state.notify_seen = seen;
+    }
     await saveState(ctx, state);
   }
   return ok;
@@ -264,7 +289,9 @@ async function writeBackConfig(ctx, patch) {
 }
 
 // ---------- Ducklog HTTP ----------
-async function duckFetch(url, { method = "GET", token, clientId, body } = {}) {
+async function duckFetch(url, { method = "GET", token, clientId, body, ctx } = {}) {
+  const tmo = ctx ? budgetTimeout(ctx, UPSTREAM_TIMEOUT_MS) : UPSTREAM_TIMEOUT_MS;
+  if (!tmo) return { status: 0, ok: false, json: null, text: "deadline_exceeded" };
   const headers = {
     "trakt-api-key": String(clientId || ""),
     "trakt-api-version": "2",
@@ -277,7 +304,7 @@ async function duckFetch(url, { method = "GET", token, clientId, body } = {}) {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      signal: AbortSignal.timeout(tmo),
     });
   } catch (err) {
     return { status: 0, ok: false, json: null, text: `network_error: ${err.message}` };
@@ -397,6 +424,7 @@ async function performRefresh(ctx, state) {
     method: "POST",
     clientId: ctx.config.client_id,
     body: tokenPayload(ctx, { refresh_token: usedRefresh, grant_type: "refresh_token" }),
+    ctx,
   });
 
   if (res.ok && res.json?.access_token) {
@@ -487,7 +515,7 @@ async function apiCall(ctx, state, path, { method = "POST", body } = {}) {
   const token = await ensureToken(ctx, state);
   if (!token) return { status: 0, ok: false, skipped: "no_token", text: "" };
   const send = (tok) =>
-    duckFetch(`${apiBase(ctx.config)}${path}`, { method, token: tok, clientId: ctx.config.client_id, body });
+    duckFetch(`${apiBase(ctx.config)}${path}`, { method, token: tok, clientId: ctx.config.client_id, body, ctx });
 
   let res = await send(token);
   if (res.status !== 401) return res;
@@ -519,6 +547,7 @@ async function refreshAccountToken(ctx, state, key, acct) {
         method: "POST",
         clientId: accountClient(ctx, acct).clientId,
         body: tokenPayload(ctx, { refresh_token: acct.refresh_token, grant_type: "refresh_token" }, acct),
+        ctx,
       });
       if (res.ok && res.json?.access_token) {
         applyToken(acct, res.json);
@@ -565,7 +594,7 @@ async function accountApiCall(ctx, state, key, acct, path, { method = "POST", bo
   const token = await ensureAccountToken(ctx, state, key, acct);
   if (!token) return { status: 0, ok: false, skipped: "account_no_token", text: "" };
   const send = (tok) =>
-    duckFetch(`${apiBase(ctx.config)}${path}`, { method, token: tok, clientId: accountClient(ctx, acct).clientId, body });
+    duckFetch(`${apiBase(ctx.config)}${path}`, { method, token: tok, clientId: accountClient(ctx, acct).clientId, body, ctx });
   const res = await send(token);
   if (res.status !== 401) return res;
   if (acct.refresh_token && (await refreshAccountToken(ctx, state, key, acct))) {
@@ -595,6 +624,7 @@ async function startAccountDevice(ctx, state, key) {
     method: "POST",
     clientId: c.clientId,
     body: tokenPayload(ctx, {}, acct),
+    ctx,
   });
   if (!res.ok || !res.json?.device_code) {
     logWarn("申请用户设备码失败", key, res.status, shortText(res.text));
@@ -663,6 +693,7 @@ async function pollAccountDevice(ctx, state, key) {
     method: "POST",
     clientId: c.clientId,
     body: tokenPayload(ctx, { code: d.device_code }, acctExisting),
+    ctx,
   });
   if (res.status === 200 && res.json?.access_token) {
     const acct = ensureAccount(state, key);
@@ -674,6 +705,7 @@ async function pollAccountDevice(ctx, state, key) {
     const me = await duckFetch(`${apiBase(ctx.config)}/users/me?extended=full`, {
       clientId: accountClient(ctx, acct).clientId,
       token: acct.access_token,
+      ctx,
     });
     const du = me.json?.username || me.json?.user?.username || null;
     if (du) acct.ducklog_user = du;
@@ -847,6 +879,8 @@ function normalizePlayback(payload = {}) {
 
 // 条目详情缓存：同一集的 started/paused/progress/stopped 会反复解析，缓存 30 分钟少打宿主 API
 const ITEM_CACHE_TTL_MS = 30 * 60 * 1000;
+// 宿主条目详情 JSON 体积不小（含 mediaSources 等），必须硬限条数，否则长期运行内存会一路涨
+const ITEM_CACHE_MAX = 200;
 const itemCache = new Map();
 
 async function hostItem(ctx, itemId) {
@@ -855,10 +889,17 @@ async function hostItem(ctx, itemId) {
   if (hit && hit.exp > Date.now()) return hit.node;
   const node = await hostFetch(ctx, `/api/plugin/items/${encodeURIComponent(key)}`);
   if (node && typeof node === "object") {
+    if (itemCache.has(key)) itemCache.delete(key);
     itemCache.set(key, { node, exp: Date.now() + ITEM_CACHE_TTL_MS });
-    if (itemCache.size > 2000) {
+    if (itemCache.size > ITEM_CACHE_MAX) {
       const now = Date.now();
       for (const [k, v] of itemCache) if (v.exp <= now) itemCache.delete(k);
+      // 仍然超限就丢最早插入的（Map 迭代按插入顺序）
+      while (itemCache.size > ITEM_CACHE_MAX) {
+        const first = itemCache.keys().next().value;
+        if (first === undefined) break;
+        itemCache.delete(first);
+      }
     }
   }
   return node;
@@ -1511,6 +1552,7 @@ async function startDeviceFlow(ctx, state) {
     method: "POST",
     clientId: ctx.config.client_id,
     body: tokenPayload(ctx),
+    ctx,
   });
   if (!res.ok || !res.json?.device_code) {
     logWarn("申请设备码失败", res.status, shortText(res.text));
@@ -1572,6 +1614,7 @@ async function pollDeviceFlow(ctx, state) {
     method: "POST",
     clientId: ctx.config.client_id,
     body: tokenPayload(ctx, { code: device.device_code }),
+    ctx,
   });
   if (res.status === 200 && res.json?.access_token) {
     applyToken(state, res.json);
@@ -1629,7 +1672,23 @@ async function pollDeviceFlow(ctx, state) {
   return { ok: false, status: res.status };
 }
 
+let tickInFlight = false;
+
 async function doTick(ctx) {
+  // 宿主超时重试会和下一分钟的定时 tick 叠在一起：同一时刻只跑一轮，避免 KV/DB 与内存被并发拖爆
+  if (tickInFlight) {
+    logStatus("tick.skip", { reason: "busy", hint: "上一轮定时任务尚未结束" });
+    return { skipped: "busy" };
+  }
+  tickInFlight = true;
+  try {
+    return await doTickWork(ctx);
+  } finally {
+    tickInFlight = false;
+  }
+}
+
+async function doTickWork(ctx) {
   const state = await loadState(ctx);
   const summary = { token: state.access_token ? "present" : "absent" };
   logStatus("tick", {
@@ -1641,6 +1700,43 @@ async function doTick(ctx) {
     has_refresh: Boolean(state.refresh_token),
     device_pending: Boolean(state.device?.device_code),
   });
+
+  // 兜底清理：超时/失效的待配对设备码、长期未绑定且无待激活码的账号占位、过期的自动发码排队
+  {
+    let swept = false;
+    const nowMs = Date.now();
+    if (state.account_devices && typeof state.account_devices === "object") {
+      for (const [key, d] of Object.entries(state.account_devices)) {
+        // 过期/失效的由 pollAccountDevice 处理（会同步写回配置页）；这里只清掉残缺条目
+        if (!d?.device_code) {
+          dropPendingAccount(state, key);
+          swept = true;
+        }
+      }
+    }
+    if (state.accounts && typeof state.accounts === "object") {
+      for (const [key, a] of Object.entries(state.accounts)) {
+        if (a && !a.access_token) {
+          const created = Date.parse(a.created_at || 0) || 0;
+          const pending = Boolean(state.account_devices?.[key]);
+          const queued = Boolean(state.auto_pair_queue?.[key]);
+          if (!pending && !queued && created && nowMs - created > 60 * 60 * 1000) {
+            delete state.accounts[key];
+            swept = true;
+          }
+        }
+      }
+    }
+    if (state.auto_pair_queue && typeof state.auto_pair_queue === "object") {
+      for (const [key, q] of Object.entries(state.auto_pair_queue)) {
+        if (!q || nowMs - Number(q.at || 0) > 24 * 3600 * 1000) {
+          delete state.auto_pair_queue[key];
+          swept = true;
+        }
+      }
+    }
+    if (swept) await saveState(ctx, state);
+  }
 
   // 后台试跑没有宿主令牌，设备码只存在进程内存；这里用真实派发的令牌落一次 KV
   if (ctx.hostToken && state.device?.device_code && state.device.persisted !== true) {
@@ -1752,6 +1848,10 @@ async function doTick(ctx) {
   // 多用户：各自挂起的设备码（不自动续码；过期/失效后由管理员重新勾选「获取配对码」）
   if (state.account_devices && typeof state.account_devices === "object") {
     for (const key of Object.keys(state.account_devices)) {
+      if (deadlineLeft(ctx) < 900) {
+        summary.deferred = "account_devices";
+        break;
+      }
       const polled = await pollAccountDevice(ctx, state, key);
       if (!summary.account_devices) summary.account_devices = {};
       summary.account_devices[key] = polled;
@@ -1761,6 +1861,10 @@ async function doTick(ctx) {
   // 自动取码模式：首次播放出现过的未配对用户，由这里补设备码（每人最多 30 分钟一次）
   if (ctx.config.auto_pair_new_users === true && state.auto_pair_queue && typeof state.auto_pair_queue === "object") {
     for (const [key, q] of Object.entries(state.auto_pair_queue)) {
+      if (deadlineLeft(ctx) < 900) {
+        summary.deferred = "auto_pair";
+        break;
+      }
       const boundKey = findAccountKey(state, { uid: q?.user_id || "", uname: q?.username || "" }) || (state.accounts?.[key] ? key : null);
       const bAcct = boundKey ? state.accounts[boundKey] : null;
       if (bAcct?.access_token && bAcct.needs_reauth !== true) {
@@ -1789,6 +1893,11 @@ async function doTick(ctx) {
     }
   }
 
+  if (deadlineLeft(ctx) < 600) {
+    summary.deferred = summary.deferred || "budget";
+    return summary;
+  }
+
   if (state.access_token) {
     const token = await ensureToken(ctx, state);
     summary.token = token ? "present" : "refresh_failed";
@@ -1806,6 +1915,10 @@ async function doTick(ctx) {
       return summary;
     }
 
+    if (deadlineLeft(ctx) < 1200) {
+      summary.deferred = "token_check";
+      return summary;
+    }
     const check = await verifyToken(ctx, state);
     summary.token_check = check;
     logStatus("token.verified", {
@@ -1832,6 +1945,10 @@ async function doTick(ctx) {
   }
   // 本轮已经处理过设备码（待确认 / 刚补发 / 刚授权）就不再重复申请
   if (summary.device) return summary;
+  if (deadlineLeft(ctx) < 900) {
+    summary.deferred = summary.deferred || "device_start";
+    return summary;
+  }
   summary.device = await startDeviceFlow(ctx, state);
   return summary;
 }
@@ -1845,6 +1962,7 @@ async function verifyToken(ctx, state) {
   const res = await duckFetch(`${apiBase(ctx.config)}/users/me?extended=full`, {
     clientId,
     token: state.access_token,
+    ctx,
   });
   const user = res.json?.username || res.json?.user?.username || res.json?.ids?.slug || null;
 
@@ -1959,6 +2077,8 @@ function buildContext(envelope, headers) {
     readOnly: envelope.readOnly === true,
     hostBase: resolveHostBase(config, headers),
     hostToken: headers["x-fbz-plugin-token"] || "",
+    // 单次 hook 处理的时间预算：超过就尽快返回，绝不让宿主等到 PLUGIN_TIMEOUT_MS 判超时重试
+    deadline: Date.now() + HOOK_BUDGET_MS,
   };
 }
 
