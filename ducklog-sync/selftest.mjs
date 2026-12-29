@@ -708,6 +708,46 @@ async function multiUserChecks() {
     { code: adminValues.pairing_code, state: adminValues.pairing_state },
   );
 
+  // 待配对占位（已排自动配对但还没输码）不应把该用户的播放丢掉：允许默认账号时回落到默认账号
+  cfg.unmapped_use_default = true;
+  cfg.auto_pair_new_users = false;
+  cfg.pairing_action = true;
+  cfg.pairing_user = "ivan";
+  await tick();
+  check(
+    "待配对占位：为 ivan 建了占位但没有令牌",
+    Boolean(kv["duck.state"]?.account_devices?.["name:ivan"]?.user_code) && !kv["duck.state"]?.accounts?.["name:ivan"]?.access_token,
+    { acc: kv["duck.state"]?.accounts?.["name:ivan"], dev: kv["duck.state"]?.account_devices?.["name:ivan"] },
+  );
+  cfg.pairing_action = false;
+  const beforeIvan = calls.length;
+  const ivanStop = await send("playback.stop", "playback.stopped", {
+    item: { id: "item-i1", itemType: "Movie", title: "占位回退影片", providerIds: { Tmdb: "702" } },
+    userId: "33333333-3333-3333-3333-333333333333",
+    username: "ivan",
+    positionTicks: 50000000000,
+    runtimeTicks: 93000000000,
+  });
+  const callIvan = calls[calls.length - 1];
+  check(
+    "待配对占位 + 允许默认账号：事件回落默认账号同步而非跳过",
+    calls.length === beforeIvan + 1 &&
+      callIvan?.path === "/scrobble/stop" &&
+      callIvan?.auth !== "Bearer tok-1" &&
+      ivanStop?.result?.ok !== false &&
+      !ivanStop?.result?.skipped,
+    { callIvan, result: ivanStop?.result },
+  );
+  cfg.unmapped_use_default = false;
+  const ivanStop2 = await send("playback.stop", "playback.stopped", {
+    item: { id: "item-i2", itemType: "Movie", title: "占位跳过影片", providerIds: { Tmdb: "703" } },
+    userId: "33333333-3333-3333-3333-333333333333",
+    username: "ivan",
+    positionTicks: 50000000000,
+    runtimeTicks: 93000000000,
+  });
+  check("待配对占位 + 关闭默认账号：仍按 account_not_bound 跳过", ivanStop2?.result?.skipped === "account_not_bound", ivanStop2?.result);
+
   mock.closeAllConnections?.();
   mock.close();
 }

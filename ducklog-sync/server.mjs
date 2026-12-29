@@ -4,7 +4,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 
 const PLUGIN_ID = "duck.sync.ducklog";
-const VERSION = "1.2.17";
+const VERSION = "1.2.18";
 const DEFAULT_API_DOMAIN = "https://ducklog-api.feifeiduck.cn";
 const DEFAULT_AUTH_DOMAIN = "https://ducklog.feifeiduck.cn";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -1312,11 +1312,20 @@ function findAccountKey(state, ident) {
   return null;
 }
 
-// 这条事件该走哪个 Ducklog 账号：匹配到单独配对的用户就用他的；否则按配置走默认账号或跳过
+// 这条事件该走哪个 Ducklog 账号：匹配到已绑定用户就用他自己的；否则按配置走默认账号或跳过。
+// 注意：存在“待配对占位”（账号记录但还没有 access_token）时，若「未配对用户同步到默认账号」是开的，
+// 必须回落到默认账号继续同步；否则只要自动配对排过队，该用户的播放就会一直被 account_not_bound 丢掉。
 function resolveSyncAccount(ctx, state) {
   const ident = eventIdentity(ctx);
   const key = findAccountKey(state, ident);
-  if (key) return { key, acct: state.accounts[key], ident };
+  if (key) {
+    const acct = state.accounts[key];
+    if (acct && acct.access_token && acct.needs_reauth !== true) return { key, acct, ident };
+    if (ctx.config.unmapped_use_default !== false) {
+      return { key: "", acct: null, ident, pendingAccount: key };
+    }
+    return { key, acct: acct || null, ident };
+  }
   if (!ident.uid && !ident.uname) return { key: "", acct: null, ident };
   if (ctx.config.unmapped_use_default === false) return { key: null, skipped: "unmapped_user", ident };
   return { key: "", acct: null, ident };
